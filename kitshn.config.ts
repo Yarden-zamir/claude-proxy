@@ -15,6 +15,7 @@ export default defineApps({
     native: {
       runsOn: ["claude-proxy-mac"],
       executable: "bin/proxy-gateway",
+      args: ["-config", "{data}/gateway.json"],
       site: { port: 18318 },
     },
     needs: { apps: ["macproxy"] },
@@ -29,7 +30,11 @@ export default defineApps({
     deploy: [{ on: "push", branch: "main", name: "prod" }],
   },
   vpsrouter: {
-    native: { runsOn: ["claude-proxy-vps"], executable: "bin/proxy-gateway" },
+    native: {
+      runsOn: ["claude-proxy-vps"],
+      executable: "bin/proxy-gateway",
+      args: ["-config", "{data}/gateway.json"],
+    },
     needs: { apps: ["vpsproxy"] },
     deploy: [{ on: "push", branch: "main", name: "prod" }],
   },
@@ -42,7 +47,11 @@ export default defineApps({
     deploy: [{ on: "push", branch: "main", name: "prod" }],
   },
   oraclerouter: {
-    native: { runsOn: ["claude-proxy-oracle"], executable: "bin/proxy-gateway" },
+    native: {
+      runsOn: ["claude-proxy-oracle"],
+      executable: "bin/proxy-gateway",
+      args: ["-config", "{data}/gateway.json"],
+    },
     needs: { apps: ["oracleproxy"] },
     deploy: [{ on: "push", branch: "main", name: "prod" }],
   },
@@ -55,7 +64,11 @@ export default defineApps({
     deploy: [{ on: "push", branch: "main", name: "prod" }],
   },
   winrouter: {
-    native: { runsOn: ["claude-proxy-windows"], executable: "bin/proxy-gateway.exe" },
+    native: {
+      runsOn: ["claude-proxy-windows"],
+      executable: "bin/proxy-gateway.exe",
+      args: ["-config", "{data}/gateway.json"],
+    },
     needs: { apps: ["winproxy"] },
     deploy: [{ on: "push", branch: "main", name: "prod" }],
   },
