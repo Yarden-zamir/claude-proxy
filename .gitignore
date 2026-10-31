@@ -1,0 +1,13 @@
+/bin/
+/dist/
+*.local.json
+.env
+.env.*
+auth/
+auths/
+claude-*.json
+client-key
+config.yaml
+credentials.json
+*.key
+*.pem
