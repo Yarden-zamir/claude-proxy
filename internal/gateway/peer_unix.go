@@ -10,8 +10,8 @@ import (
 )
 
 // Verify the connected process before any application credentials are written to the local socket.
-func dialKitshn(ctx context.Context, path string, expected uint32) (net.Conn, error) {
-	conn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", path)
+func dialKitshn(ctx context.Context, config Config) (net.Conn, error) {
+	conn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", config.KitshnSocket)
 	if err != nil {
 		return nil, err
 	}
@@ -31,7 +31,7 @@ func dialKitshn(ctx context.Context, path string, expected uint32) (net.Conn, er
 		_ = conn.Close()
 		return nil, err
 	}
-	if peerErr != nil || uid != expected {
+	if peerErr != nil || config.KitshnUID == nil || uid != *config.KitshnUID {
 		_ = conn.Close()
 		return nil, errors.New("Kitshn socket peer is not the expected user")
 	}

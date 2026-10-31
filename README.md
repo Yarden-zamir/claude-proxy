@@ -21,9 +21,11 @@ The examples are not production configuration files.
   request after it might have reached the Mac. An interrupted stream ends with an error and cannot resume on a
   different account or machine.
 
-The gateway listens on a loopback IP only. Its Kitshn link uses a Unix socket; Windows can currently run in local-only
-mode, but Windows named-pipe routing is not implemented. A `view` grant on the live-site card permits HTTP requests,
-including POSTs. The guard limits the routes it forwards; it does not make those POSTs read-only.
+The gateway listens on a loopback IP only. Its Kitshn link uses a Unix socket on macOS and Linux. On Windows it checks
+the control pipe and the current link pipe belong to its own Windows account before sending a request. Windows link
+discovery depends on the draft Kitshn change and the relay is not implemented yet, so use local-only mode for now.
+A `view` grant on the live-site card permits HTTP requests, including POSTs. The guard limits the routes it forwards;
+it does not make those POSTs read-only.
 
 On Linux and macOS the gateway checks that the connected Unix-socket peer has the configured Kitshn daemon user ID
 before sending it a key. Another process running as that same OS user is inside the same trust boundary. The signed
@@ -46,7 +48,8 @@ SHA-256 digest before extracting just the binary. The manual GitHub workflow bui
 does not deploy or start them. Supplying `CLIPROXY_ARCHIVE_DIR` allows a previously downloaded, still-verified archive.
 
 `proxy-gateway -config /absolute/path/to/config.json` reads a local configuration. The files under `examples/` show
-the shapes for a Mac guard, a Linux router, and a Windows local-only router; copy and adapt them outside the repo.
+the shapes for a Mac guard, a Linux router, and Windows local-only and future linked routers; copy and adapt them outside
+the repo.
 When Kitshn eventually provides `KITSHN_DATA_DIR`, omitting `-config` selects `gateway.json` in that directory.
 On macOS and Linux, the router refuses a client-key file readable by other users. On Windows, protect the data folder
 and key with an appropriate user-only ACL; the gateway does not currently verify Windows ACLs. Never put a real key

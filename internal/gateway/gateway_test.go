@@ -52,6 +52,35 @@ func TestConfigRefusesNonlocalOriginsAndIncompletePrimary(t *testing.T) {
 	}
 }
 
+func TestWindowsControlPipeMustBeLocal(t *testing.T) {
+	for _, path := range []string{`\\.\pipe\kitshn-yarden`, `\\.\PIPE\KITSHN-name with spaces`} {
+		if !validControlPipe(path) {
+			t.Fatalf("rejected local pipe %q", path)
+		}
+	}
+	for _, path := range []string{`\\host\pipe\kitshn-user`, `\\.\pipe\kitshn-`, `\\.\pipe\kitshn-user\other`, `\\.\pipe\other`, "\\\\.\\pipe\\kitshn-user\x01"} {
+		if validControlPipe(path) {
+			t.Fatalf("accepted invalid control pipe %q", path)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		good := Config{Mode: "router", Listen: "127.0.0.1:8317", LocalURL: "http://127.0.0.1:8318", KeyFile: keyFile(t), KitshnControlPipe: `\\.\pipe\kitshn-user`, CardID: "live-mac-proxy"}
+		if err := good.Validate(); err != nil {
+			t.Fatalf("rejected Windows router: %v", err)
+		}
+		uid := uint32(1)
+		for _, invalid := range []Config{
+			{Mode: good.Mode, Listen: good.Listen, LocalURL: good.LocalURL, KeyFile: good.KeyFile, KitshnControlPipe: `\\other\pipe\kitshn-user`, CardID: good.CardID},
+			{Mode: good.Mode, Listen: good.Listen, LocalURL: good.LocalURL, KeyFile: good.KeyFile, KitshnControlPipe: good.KitshnControlPipe},
+			{Mode: good.Mode, Listen: good.Listen, LocalURL: good.LocalURL, KeyFile: good.KeyFile, KitshnControlPipe: good.KitshnControlPipe, KitshnUID: &uid, CardID: good.CardID},
+		} {
+			if err := invalid.Validate(); err == nil {
+				t.Fatalf("accepted invalid Windows router: %+v", invalid)
+			}
+		}
+	}
+}
+
 func TestRouterNormalizesAuthenticatedHeaders(t *testing.T) {
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" || len(r.Header.Values("X-Api-Key")) != 1 ||

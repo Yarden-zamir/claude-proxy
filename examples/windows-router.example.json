@@ -1,0 +1,9 @@
+{
+  "mode": "router",
+  "listen": "127.0.0.1:8317",
+  "local_url": "http://127.0.0.1:8318",
+  "key_file": "C:\\Users\\example\\AppData\\Local\\t3-claude-proxy\\client-key",
+  "kitshn_control_pipe": "\\\\.\\pipe\\kitshn-example",
+  "card_id": "live-mac-claude-proxy",
+  "probe_interval_seconds": 10
+}

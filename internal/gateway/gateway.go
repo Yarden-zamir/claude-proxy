@@ -46,24 +46,24 @@ func New(c Config) (*Gateway, error) {
 			return nil, err
 		}
 	}
-	if c.KitshnSocket != "" {
+	if c.KitshnSocket != "" || c.KitshnControlPipe != "" {
 		primary := &url.URL{Scheme: "http", Host: "kitshn", Path: "/site/" + c.CardID}
-		unixTransport := &http.Transport{
+		linkTransport := &http.Transport{
 			Proxy:             nil,
 			DisableKeepAlives: true, // Avoid transport-level retries on a reused connection.
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return dialKitshn(ctx, c.KitshnSocket, *c.KitshnUID)
+				return dialKitshn(ctx, c)
 			},
 		}
 		g.primaryURL = primary.String() + "/"
 		g.primaryClient = &http.Client{
-			Transport: unixTransport,
+			Transport: linkTransport,
 			Timeout:   3 * time.Second,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		}
-		g.primary = makeProxy(primary, unixTransport, g.markPrimaryFailed)
+		g.primary = makeProxy(primary, linkTransport, g.markPrimaryFailed)
 	}
 	return g, nil
 }

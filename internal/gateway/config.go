@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Config contains no credentials. KeyFile points to a private file on this machine.
@@ -23,6 +24,7 @@ type Config struct {
 	KeyFile              string  `json:"key_file,omitempty"`
 	KitshnSocket         string  `json:"kitshn_socket,omitempty"`
 	KitshnUID            *uint32 `json:"kitshn_uid,omitempty"`
+	KitshnControlPipe    string  `json:"kitshn_control_pipe,omitempty"`
 	CardID               string  `json:"card_id,omitempty"`
 	ProbeIntervalSeconds int     `json:"probe_interval_seconds,omitempty"`
 }
@@ -69,7 +71,7 @@ func (c Config) Validate() error {
 		return errors.New("local_url must use a loopback IP")
 	}
 	if c.Mode == "guard" {
-		if c.KeyFile != "" || c.KitshnSocket != "" || c.KitshnUID != nil || c.CardID != "" || c.ProbeIntervalSeconds != 0 {
+		if c.KeyFile != "" || c.KitshnSocket != "" || c.KitshnUID != nil || c.KitshnControlPipe != "" || c.CardID != "" || c.ProbeIntervalSeconds != 0 {
 			return errors.New("router options cannot be set on a guard")
 		}
 		return nil
@@ -77,21 +79,36 @@ func (c Config) Validate() error {
 	if !filepath.IsAbs(c.KeyFile) {
 		return errors.New("router key_file must be an absolute path")
 	}
-	if (c.KitshnSocket == "") != (c.CardID == "") || (c.KitshnSocket == "") != (c.KitshnUID == nil) {
-		return errors.New("kitshn_socket, kitshn_uid and card_id must be set together")
-	}
-	if c.KitshnSocket != "" {
-		if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-			return errors.New("Kitshn socket peer verification is not implemented on this platform")
+	if c.KitshnSocket != "" || c.KitshnControlPipe != "" || c.KitshnUID != nil || c.CardID != "" {
+		if !cardIDPattern.MatchString(c.CardID) {
+			return errors.New("card_id must be a Kitshn card ID")
 		}
-		if !filepath.IsAbs(c.KitshnSocket) || !cardIDPattern.MatchString(c.CardID) {
-			return errors.New("kitshn_socket must be an absolute path and card_id must be a Kitshn card ID")
+		if runtime.GOOS == "windows" {
+			if c.KitshnSocket != "" || c.KitshnUID != nil || !validControlPipe(c.KitshnControlPipe) {
+				return errors.New("Windows routing needs a local kitshn_control_pipe and no kitshn_socket or kitshn_uid")
+			}
+		} else if (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && c.KitshnControlPipe == "" {
+			if !filepath.IsAbs(c.KitshnSocket) || c.KitshnUID == nil {
+				return errors.New("routing needs an absolute kitshn_socket and its kitshn_uid")
+			}
+		} else {
+			return errors.New("Kitshn socket peer verification is not implemented on this platform")
 		}
 	}
 	if c.ProbeIntervalSeconds < 0 || c.ProbeIntervalSeconds > 300 {
 		return errors.New("probe_interval_seconds must be between 0 and 300")
 	}
 	return nil
+}
+
+// The daemon's control pipe is local. A network pipe or a device path must never receive a status request.
+func validControlPipe(path string) bool {
+	const prefix = `\\.\pipe\kitshn-`
+	if len(path) <= len(prefix) || len(path) > 240 || !strings.EqualFold(path[:len(prefix)], prefix) {
+		return false
+	}
+	return !strings.ContainsAny(path[len(prefix):], `\/`+":") &&
+		strings.IndexFunc(path[len(prefix):], unicode.IsControl) < 0
 }
 
 func (c Config) probeInterval() time.Duration {
