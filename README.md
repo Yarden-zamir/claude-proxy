@@ -17,9 +17,10 @@ The examples are not production configuration files.
 - **proxy-gateway guard** forwards only the Anthropic API paths used here to a local CLIProxyAPI, while removing
   Cloudflare Access credentials and untrusted forwarding headers.
 - **proxy-gateway router** authenticates callers with a local key, prefers a healthy Kitshn link to the Mac, and
-  directs subsequent requests to a local CLIProxyAPI if that link is unavailable. It never intentionally replays a
-  request after it might have reached the Mac. An interrupted stream ends with an error and cannot resume on a
-  different account or machine.
+  directs requests to a local CLIProxyAPI when the health check fails or the link cannot open before the request is
+  sent. It never intentionally replays a request after it might have reached the Mac. If the Mac goes away while the
+  local link is still open, a request may fail before the next health probe detects it. An interrupted stream ends with
+  an error and cannot resume on a different account or machine.
 
 The gateway listens on a loopback IP only. Its Kitshn link uses a Unix socket on macOS and Linux. On Windows it checks
 the control pipe and the current link pipe belong to its own Windows account before sending a request. Windows link

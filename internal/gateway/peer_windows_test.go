@@ -99,6 +99,13 @@ func TestWindowsDiscoversLinkAgainAfterDaemonRestart(t *testing.T) {
 	}
 	check("first")
 	_ = first.Close()
+	// A vanished pipe fails before any request is sent, so this request can safely use the fallback.
+	res := request(t, &http.Client{Timeout: 5 * time.Second}, router.URL, "/v1/messages", syntheticKey)
+	body, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if string(body) != "fallback" || g.primaryHealthy() {
+		t.Fatalf("lost link: got %q, healthy %v", body, g.primaryHealthy())
+	}
 	current.Store(`\\.\pipe\other-server-link-0000000000000002`)
 	check("fallback") // A status response cannot make the router contact an unrelated pipe.
 	second := controlPath + "-link-0000000000000002"

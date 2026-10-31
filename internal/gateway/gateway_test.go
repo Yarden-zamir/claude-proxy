@@ -181,6 +181,41 @@ func request(t *testing.T, client *http.Client, url, path, key string) *http.Res
 	return res
 }
 
+func TestRouterFallsBackWhenLinkCannotOpenBeforeRequest(t *testing.T) {
+	var primaryPosts atomic.Int32
+	socket := unixServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			primaryPosts.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_, _ = w.Write(body)
+	}))
+	defer local.Close()
+	g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), KitshnSocket: socket, KitshnUID: ownUID(), CardID: "live-mac-proxy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Probe(context.Background())
+	if !g.primaryHealthy() {
+		t.Fatal("the initial probe did not find the primary")
+	}
+	// The probe was good, but the socket disappears before the caller's next request.
+	if err := os.Remove(socket); err != nil {
+		t.Fatal(err)
+	}
+	router := httptest.NewServer(g)
+	defer router.Close()
+	res := request(t, &http.Client{Timeout: 3 * time.Second}, router.URL, "/v1/messages", syntheticKey)
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusOK || string(body) != "hello" || primaryPosts.Load() != 0 || g.primaryHealthy() {
+		t.Fatalf("fallback status %d, body %q, primary calls %d, healthy %v", res.StatusCode, body, primaryPosts.Load(), g.primaryHealthy())
+	}
+}
+
 func TestRouterStreamsSelectsFallbackAndNeverReplaysAnInterruptedRequest(t *testing.T) {
 	var primaryUp, interrupt atomic.Bool
 	primaryUp.Store(true)

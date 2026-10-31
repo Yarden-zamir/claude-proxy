@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -177,7 +179,32 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				panic(problem)
 			}
 		}()
-		g.primary.ServeHTTP(w, r)
+		// Establish and verify the local link before handing it any request bytes. Only this failure is known
+		// to be safe to send to the local proxy; after it opens, an error may mean the remote request ran.
+		conn, err := dialKitshn(r.Context(), g.config)
+		if err != nil {
+			if r.Context().Err() == nil {
+				g.markPrimaryFailed()
+				g.local.ServeHTTP(w, r)
+			}
+			return
+		}
+		defer conn.Close()
+		var claimed atomic.Bool
+		transport := &http.Transport{
+			Proxy:             nil,
+			DisableKeepAlives: true,
+			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				if !claimed.CompareAndSwap(false, true) {
+					return nil, errors.New("the checked Kitshn connection was already used")
+				}
+				return conn, nil
+			},
+		}
+		defer transport.CloseIdleConnections()
+		proxy := *g.primary
+		proxy.Transport = transport
+		proxy.ServeHTTP(w, r)
 		return
 	}
 	g.local.ServeHTTP(w, r)
