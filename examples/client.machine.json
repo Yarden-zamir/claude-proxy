@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "role": "client",
+  "proxyPort": 8318,
+  "listenPort": 8317,
+  "preferredMachine": "publisher-machine-id"
+}

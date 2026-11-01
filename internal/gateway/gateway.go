@@ -20,7 +20,6 @@ import (
 // Gateway never retries a request on another upstream once it may have left this machine.
 type Gateway struct {
 	config        Config
-	key           string
 	local         *httputil.ReverseProxy
 	primary       *httputil.ReverseProxy
 	primaryClient *http.Client
@@ -31,6 +30,13 @@ type Gateway struct {
 }
 
 func New(c Config) (*Gateway, error) {
+	if c.Mode == "guard" {
+		return nil, errors.New("publishing requires the Kitshn provider guard")
+	}
+	return newGateway(c)
+}
+
+func newGateway(c Config) (*Gateway, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -42,14 +48,12 @@ func New(c Config) (*Gateway, error) {
 	}
 	g.local = makeProxy(local, transport, nil)
 	if c.Mode == "router" {
-		var err error
-		g.key, err = readKey(c.KeyFile)
-		if err != nil {
+		if _, err := readKey(c.KeyFile); err != nil {
 			return nil, err
 		}
 	}
-	if c.KitshnSocket != "" || c.KitshnControlPipe != "" {
-		primary := &url.URL{Scheme: "http", Host: "kitshn", Path: "/site/" + c.CardID}
+	if c.LinkSocket != "" {
+		primary := &url.URL{Scheme: "http", Host: "link", Path: "/claude-proxy/" + c.PreferredMachine}
 		linkTransport := &http.Transport{
 			Proxy:             nil,
 			DisableKeepAlives: true, // Avoid transport-level retries on a reused connection.
@@ -57,7 +61,7 @@ func New(c Config) (*Gateway, error) {
 				return dialKitshn(ctx, c)
 			},
 		}
-		g.primaryURL = primary.String() + "/"
+		g.primaryURL = primary.String() + "/v1/models"
 		g.primaryClient = &http.Client{
 			Transport: linkTransport,
 			Timeout:   3 * time.Second,
@@ -66,6 +70,12 @@ func New(c Config) (*Gateway, error) {
 			},
 		}
 		g.primary = makeProxy(primary, linkTransport, g.markPrimaryFailed)
+		rewrite := g.primary.Rewrite
+		g.primary.Rewrite = func(request *httputil.ProxyRequest) {
+			rewrite(request)
+			request.Out.Header.Del("Authorization")
+			request.Out.Header.Del("X-Api-Key")
+		}
 	}
 	return g, nil
 }
@@ -79,6 +89,9 @@ func makeProxy(target *url.URL, transport http.RoundTripper, failed func()) *htt
 		Transport:     transport,
 		FlushInterval: -1,
 		ModifyResponse: func(response *http.Response) error {
+			if failed != nil && (response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusBadGateway || response.StatusCode == http.StatusServiceUnavailable) {
+				failed()
+			}
 			cookies := response.Header.Values("Set-Cookie")
 			response.Header.Del("Set-Cookie")
 			for _, cookie := range cookies {
@@ -106,25 +119,12 @@ func makeProxy(target *url.URL, transport http.RoundTripper, failed func()) *htt
 func stripUntrusted(headers http.Header) {
 	for name := range headers {
 		lower := strings.ToLower(name)
-		if strings.HasPrefix(lower, "cf-access-") || strings.HasPrefix(lower, "x-forwarded-") ||
+		if strings.HasPrefix(lower, "cf-") || strings.HasPrefix(lower, "x-forwarded-") ||
 			lower == "forwarded" || lower == "x-real-ip" || lower == "cf-connecting-ip" {
 			delete(headers, name)
 		}
 	}
-	var cookies []string
-	for _, value := range headers.Values("Cookie") {
-		for _, item := range strings.Split(value, ";") {
-			item = strings.TrimSpace(item)
-			name, _, _ := strings.Cut(item, "=")
-			if item != "" && !strings.EqualFold(strings.TrimSpace(name), "CF_Authorization") {
-				cookies = append(cookies, item)
-			}
-		}
-	}
 	headers.Del("Cookie")
-	if len(cookies) > 0 {
-		headers.Set("Cookie", strings.Join(cookies, "; "))
-	}
 }
 
 func allowed(r *http.Request) bool {
@@ -159,13 +159,18 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if g.config.Mode == "router" {
-		if !validKey(g.key, r) {
+		key, err := readKey(g.config.KeyFile)
+		if err != nil {
+			http.Error(w, "Proxy authentication unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !validKey(key, r) {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
 		// Pass exactly one authenticated application key upstream, regardless of duplicate or alternate headers.
 		r.Header.Del("Authorization")
-		r.Header.Set("X-Api-Key", g.key)
+		r.Header.Set("X-Api-Key", key)
 	}
 	if g.primary != nil && g.primaryHealthy() {
 		defer func() {
@@ -232,7 +237,7 @@ func (g *Gateway) Probe(ctx context.Context) {
 		finish(false)
 		return
 	}
-	req.Header.Set("X-Api-Key", g.key)
+	req.Header.Set("Kitshn-Audit-Name", "proxy-probe")
 	res, err := g.primaryClient.Do(req)
 	if err != nil {
 		finish(false)

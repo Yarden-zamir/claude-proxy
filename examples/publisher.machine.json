@@ -1,0 +1,6 @@
+{
+  "enabled": true,
+  "role": "publish",
+  "proxyPort": 8317,
+  "listenPort": 18318
+}

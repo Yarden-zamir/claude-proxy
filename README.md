@@ -1,69 +1,135 @@
 # Claude proxy for personal machines
 
-This repository is being prepared to manage an existing CLIProxyAPI installation on a Mac, two Linux VPSs, and a
-Windows machine. Credentials, OAuth tokens, private configuration files, and API keys belong on each machine, not in
-this repository. The existing installed services have not been replaced by this project.
+One portable package runs a local Claude subscription pool and an optional Kitshn gateway. CLIProxyAPI chooses an
+available account. Kitshn chooses which machines publish a pool and which prefer another machine before falling back
+to their own pool. Each machine authorizes its own accounts; OAuth tokens and application keys stay on that machine.
 
-**Status: work in progress.** The Kitshn relay and the native-service recipe needed to deploy this project are not
-implemented yet. The draft `kitshn.config.ts` describes one proxy and one gateway per machine, but the current Kitshn
-release does not accept native recipes. The proposed Kitshn change accepts the shape only for checking and refuses all
-native deploys. Do not activate a deployment until the lifecycle exists and is tested with a harmless local service.
-The examples are not production configuration files.
+## Recipe and state
 
-## Components
+[`recipe.json`](recipe.json) defines binaries, arguments and service supervision across platforms. It contains no
+machine IDs, selectors, account names or credentials. It is this package's installer recipe, embedded in the gateway;
+it does not require a new Kitshn deployment DSL or a new relay.
 
-- **CLIProxyAPI** maintains the locally authorized Claude accounts and selects an available account. Each machine
-  that must operate independently needs its own sign-ins; never copy OAuth refresh tokens between machines.
-- **proxy-gateway guard** forwards only the Anthropic API paths used here to a local CLIProxyAPI, while removing
-  Cloudflare Access credentials and untrusted forwarding headers.
-- **proxy-gateway router** authenticates callers with a local key, prefers a healthy Kitshn link to the Mac, and
-  directs requests to a local CLIProxyAPI when the health check fails or the link cannot open before the request is
-  sent. It never intentionally replays a request after it might have reached the Mac. If the Mac goes away while the
-  local link is still open, a request may fail before the next health probe detects it. An interrupted stream ends with
-  an error and cannot resume on a different account or machine.
+| Platform | Core and gateway supervision |
+| --- | --- |
+| macOS | launchd user agents |
+| Linux | systemd user services; requires linger to be enabled for this user |
+| Windows | headless Task Scheduler tasks under the signed-in user; logon and 5-minute watchdog |
 
-The gateway listens on a loopback IP only. Its Kitshn link uses a Unix socket on macOS and Linux. On Windows it checks
-the control pipe and the current link pipe belong to its own Windows account before sending a request. Windows link
-discovery depends on the draft Kitshn change and the relay is not implemented yet, so use local-only mode for now.
-A `view` grant on the live-site card permits HTTP requests, including POSTs. The guard limits the routes it forwards;
-it does not make those POSTs read-only.
+Kitshn's existing protocol-2 desired state, kind `claude-proxy.settings`, holds placement:
 
-On Linux and macOS the gateway checks that the connected Unix-socket peer has the configured Kitshn daemon user ID
-before sending it a key. Another process running as that same OS user is inside the same trust boundary. The signed
-Kitshn relay is still unfinished, so the primary route must not be enabled yet.
+| Part | Accepted fields |
+| --- | --- |
+| Shared | `probeIntervalSeconds` (60–300; default 60) |
+| Machine | `enabled`, `role`, `listenPort`, `proxyPort`, `preferredMachine` |
 
-The Kitshn Worker and Cloudflare can see data that passes through the planned relay, including prompt content and the
-proxy's client key. Claude account OAuth credentials stay on the machine running that proxy. The gateway does not log
-request bodies, keys, authorization headers, or query strings.
+Machine state is disabled by default. Roles are `local`, `publish` and `client`. Only a client selects a preferred
+machine. Unknown fields, credential fields, shared machine assignments, invalid ports and routing to oneself are
+rejected. See [`examples/`](examples/) for generic desired-state parts. Change placement in Kitshn, rather than adding
+machine-specific entries to the recipe. Desired state contains no secrets and grants no access.
 
-## Build and verify
+## Routing and access
+
+- **Publisher:** local Claude clients call its CLIProxyAPI directly. A separate loopback guard exposes the permitted
+  Anthropic paths through the registered Kitshn resource `proxy`.
+- **Client:** local Claude clients authenticate to the loopback gateway using this machine's key. After a successful
+  `/v1/models` probe, it prefers `http://link/claude-proxy/<preferred-machine>/…` through Kitshn. It strips the local
+  application key before sending the request to the link. When the link is unavailable, it uses the local core.
+- **Local:** the gateway uses only its local core.
+
+The gateway discovers the daemon through `kitshn provider`. Registration supplies the current link socket or Windows
+pipe. Every dial verifies the actual peer's Unix UID or Windows SID. Unix UID discovery follows Kitshn's existing
+`KITSHN_DAEMON_UID`, protected shared/runtime folder, and own-user precedence.
+
+The publisher checks Kitshn's advertised identity headers through the live daemon, requires level `use` on `proxy`,
+then removes identity headers and injects only its own local core key. The resource maps a circle's `view` right to
+`use`: authorized machines may POST prompts. Allowed routes are model reads, messages and token counting. Management,
+OAuth and other API routes are blocked. A standalone guard cannot bypass provider authorization.
+
+Publishing creates a card in the tray. The owner must place it and approve access. A private circle should contain
+only the intended machine members. The installer does not create grants or move cards. If an old manual exposure
+already claims the service, remove that exposure before adopting the provider.
+
+Grant expiry, revocation, daemon disconnect and a silent daemon past its advertised `graceMs` cancel active
+publishing streams. Requests that may already have
+reached a publisher are never automatically replayed locally. A sudden outage can fail a request before the next
+probe, and an interrupted stream must be retried by its caller. A failed socket open before any request is sent can
+fall back immediately. Link responses of 403, 502 or 503 select local fallback for the next request while preserving
+the original response. Probes use a 60–300 second interval and the `proxy-probe` audit name. A disconnected client also
+falls back locally. A disconnected publisher refuses access.
+
+The Kitshn Worker and Cloudflare carry prompt traffic and belong to its trust boundary. Claude OAuth credentials and
+proxy application keys do not travel through the link. The gateway does not log bodies, keys, identity headers or
+query strings. Protect local data with owner-only permissions; Windows installations need an owner-only ACL.
+
+## Build and install
 
 ```sh
 go test -race ./...
+go vet ./...
 go build -o bin/proxy-gateway ./cmd/proxy-gateway
 ```
 
-`scripts/build-artifact.sh <target> <new-output-dir>` builds a gateway and extracts the pinned upstream proxy for
-`darwin-arm64`, `linux-amd64`, `linux-arm64`, or `windows-amd64`. It checks the upstream archive against the committed
-SHA-256 digest before extracting just the binary. The manual GitHub workflow builds the same platform artifacts; it
-does not deploy or start them. Supplying `CLIPROXY_ARCHIVE_DIR` allows a previously downloaded, still-verified archive.
+`scripts/build-artifact.sh <target> <new-output-dir>` builds the gateway, copies its recipe and extracts the pinned
+CLIProxyAPI release after checking its archive against the committed SHA-256 digest. Targets are `darwin-arm64`,
+`linux-amd64`, `linux-arm64` and `windows-amd64`. The manual artifact workflow builds these bundles without deploying
+them. `CLIPROXY_ARCHIVE_DIR` can supply an already downloaded archive; its checksum is still verified.
 
-`proxy-gateway -config /absolute/path/to/config.json` reads a local configuration. The files under `examples/` show
-the shapes for a Mac guard, a Linux router, and Windows local-only and future linked routers; copy and adapt them outside
-the repo.
-When Kitshn eventually provides `KITSHN_DATA_DIR`, omitting `-config` selects `gateway.json` in that directory.
-On macOS and Linux, the router refuses a client-key file readable by other users. On Windows, protect the data folder
-and key with an appropriate user-only ACL; the gateway does not currently verify Windows ACLs. Never put a real key
-in a configuration file, command argument, GitHub Actions log, or git history.
+The installer adopts an existing local pool. Before installing, prepare this user's data directory with:
 
-The official upstream release and the small loopback-only Claude sign-in patch are pinned under `third_party/`. The
-patched helper is for interactive login; the official release's Claude callback otherwise listens on every interface.
-Do not log in or activate a new service during a build or test.
+- `bin/cli-proxy-api` (`.exe` on Windows), a loopback-only `config.yaml` and its local account authorizations;
+- a private `client-key` accepted by that core;
+- the installed Kitshn CLI, with this OS user allowed to register a provider.
 
-## Next work
+Run the built gateway as the same user who owns the pool. For example, an initial publisher uses:
 
-Implement Kitshn's signed machine-to-machine relay and the native-service lifecycle with a clear, owner-controlled OS
-user on each machine. Then connect verified platform artifacts to a deployment workflow, validate the route,
-streaming, revocation and failure behavior with synthetic services, and adopt existing installations without
-overwriting their credentials. The Kitshn daemon and the current proxy run as different users on one VPS, so running
-repo code as the daemon user is not an automatic substitute for managing the proxy user's service.
+```sh
+./bin/proxy-gateway -install -kitshn /absolute/path/to/kitshn \
+  -data-dir /absolute/path/to/private-proxy-data -role publish
+```
+
+A client instead uses `-role client -preferred-machine <publisher-machine-id>`; an independent pool uses `-role local`.
+The installer detects the core's port from its existing configuration; `-proxy-port` overrides detection. The gateway
+defaults to 8317 for local/client roles and 18318 for publishing. Use `-listen-port` when needed; core and gateway
+ports must differ. The data directory defaults to `~/.local/share/t3-claude-proxy` on every platform.
+
+Those role flags seed Kitshn once through atomic provider `desired-init`. Existing machine state, including `{}` or a
+concurrent owner disable, wins over installation flags. An older Kitshn version refuses initialization safely; the
+provider retains local fallback and retries after reconnecting to a supporting version. Subsequent changes belong in Kitshn. A local `placement-cache.json` allows fallback after a
+restart while the daemon is unavailable; it never authorizes a caller.
+
+Installation preserves an existing core service definition, starts a stopped or missing core, backs up the first
+gateway service definition, and updates that gateway service. An already-running core stays alive so existing Claude
+requests continue. Explicit `-install` enables the persistent services, including a previously disabled core; it
+reports that change. On Linux it refuses installation unless `loginctl` already reports `Linger=yes`; it never
+changes linger authorization. Versioned gateway executables permit
+Windows updates while the old executable runs. Old binaries and private backups remain available for rollback.
+
+The provider updates only user-level Claude `apiKeyHelper` and `env.ANTHROPIC_BASE_URL`, preserving other preferences
+and settings symlinks. It keeps the original in `claude-settings.before-provider.json`, outside the repository.
+Project settings can override the user-level values. T3 services and settings are not restarted or edited.
+
+`-uninstall -data-dir /absolute/path/to/private-proxy-data` removes the gateway service, restores its first service
+backup when present, and restores only the two owned Claude keys from the first settings backup. Later unrelated
+preferences survive. The core keeps running; local accounts, keys, backups and versioned executables remain.
+
+The local proxy is a dependency of new Claude turns. If it stops, turns fail until the supervisor restores it.
+Disabling placement stops the gateway and points Claude at its independently supervised local core.
+
+For an explicitly configured local-only router, `-config /absolute/path/to/router.json` remains available. See
+[`examples/standalone-local.example.json`](examples/standalone-local.example.json). Provider mode is the supported path
+for publishing and automatic link discovery.
+
+## Accounts and usage
+
+Authorize each subscription separately on every machine that needs independent fallback. Use the pinned,
+loopback-only interactive login helper described under [`third_party/`](third_party/cliproxyapi/README.md); account
+credentials are never part of a build or deployment. Do not copy refresh tokens between machines.
+
+T3 Code's existing CLIProxyAPI Usage source reads the local management API and displays each account, plus the pooled
+provider limit. Keep management local, use T3's supported settings action or `t3_usage_source_add`, and let its secret
+store hold the management key. Do not write T3's userdata files by hand. The publishing guard never exposes management.
+
+When rotating a local client key, add the new core key first, update its private `client-key`, and keep the old core
+key until Claude's helper cache has expired and old callers have drained. The gateway reads the current file on each
+request; no gateway restart is needed for a key rotation.

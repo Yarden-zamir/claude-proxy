@@ -71,6 +71,7 @@ fi
 test -s "$stage/bin/cli-proxy-api$suffix"
 rm "$stage/$archive"
 cp "$repo_dir/third_party/cliproxyapi/LICENSE" "$stage/CLIProxyAPI-LICENSE"
+cp "$repo_dir/recipe.json" "$stage/recipe.json"
 (cd "$repo_dir" && GOOS="$go_os" GOARCH="$go_arch" CGO_ENABLED=0 go build -trimpath -buildvcs=false \
   -o "$stage/bin/proxy-gateway$suffix" ./cmd/proxy-gateway)
 chmod 755 "$stage/bin/cli-proxy-api$suffix" "$stage/bin/proxy-gateway$suffix"

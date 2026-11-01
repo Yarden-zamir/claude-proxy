@@ -2,5 +2,5 @@
   "mode": "router",
   "listen": "127.0.0.1:8317",
   "local_url": "http://127.0.0.1:8318",
-  "key_file": "C:\\Users\\example\\AppData\\Local\\t3-claude-proxy\\client-key"
+  "key_file": "/absolute/path/to/private-proxy-data/client-key"
 }

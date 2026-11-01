@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -42,7 +43,7 @@ func TestConfigRefusesNonlocalOriginsAndIncompletePrimary(t *testing.T) {
 		{Mode: "router", Listen: good.Listen, LocalURL: "http://example.com:8318", KeyFile: good.KeyFile},
 		{Mode: "router", Listen: good.Listen, LocalURL: "http://127.0.0.1:8318/path", KeyFile: good.KeyFile},
 		{Mode: "router", Listen: good.Listen, LocalURL: good.LocalURL, KeyFile: "relative-key"},
-		{Mode: "router", Listen: good.Listen, LocalURL: good.LocalURL, KeyFile: good.KeyFile, CardID: "site"},
+		{Mode: "router", Listen: good.Listen, LocalURL: good.LocalURL, KeyFile: good.KeyFile, PreferredMachine: "site"},
 		{Mode: "guard", Listen: good.Listen, LocalURL: good.LocalURL, KeyFile: good.KeyFile},
 	}
 	for _, c := range cases {
@@ -50,33 +51,31 @@ func TestConfigRefusesNonlocalOriginsAndIncompletePrimary(t *testing.T) {
 			t.Fatalf("accepted unsafe config: %+v", c)
 		}
 	}
+	if _, err := New(Config{Mode: "guard", Listen: good.Listen, LocalURL: good.LocalURL}); err == nil {
+		t.Fatal("a publishing guard started without Kitshn access checks")
+	}
 }
 
-func TestWindowsControlPipeMustBeLocal(t *testing.T) {
-	for _, path := range []string{`\\.\pipe\kitshn-yarden`, `\\.\PIPE\KITSHN-name with spaces`} {
-		if !validControlPipe(path) {
-			t.Fatalf("rejected local pipe %q", path)
+func TestWindowsLinkPipeMustBeLocalAndRegistered(t *testing.T) {
+	goodPipe := `\\.\pipe\kitshn-yarden-link-0000000000000001`
+	for _, path := range []string{goodPipe, `\\.\PIPE\KITSHN-name with spaces-link-abcdef0123456789`} {
+		if !validLinkPipe(path) {
+			t.Fatalf("rejected local link pipe %q", path)
 		}
 	}
-	for _, path := range []string{`\\host\pipe\kitshn-user`, `\\.\pipe\kitshn-`, `\\.\pipe\kitshn-user\other`, `\\.\pipe\other`, "\\\\.\\pipe\\kitshn-user\x01"} {
-		if validControlPipe(path) {
-			t.Fatalf("accepted invalid control pipe %q", path)
+	for _, path := range []string{`\\host\pipe\kitshn-user-link-0000000000000001`, `\\.\pipe\kitshn-user`, `\\.\pipe\other-link-0000000000000001`, goodPipe + `\other`, goodPipe + "\x01"} {
+		if validLinkPipe(path) {
+			t.Fatalf("accepted invalid link pipe %q", path)
 		}
 	}
 	if runtime.GOOS == "windows" {
-		good := Config{Mode: "router", Listen: "127.0.0.1:8317", LocalURL: "http://127.0.0.1:8318", KeyFile: keyFile(t), KitshnControlPipe: `\\.\pipe\kitshn-user`, CardID: "live-mac-proxy"}
+		good := Config{Mode: "router", Listen: "127.0.0.1:8317", LocalURL: "http://127.0.0.1:8318", KeyFile: keyFile(t), LinkSocket: goodPipe, PreferredMachine: "publisher-123"}
 		if err := good.Validate(); err != nil {
-			t.Fatalf("rejected Windows router: %v", err)
+			t.Fatal(err)
 		}
-		uid := uint32(1)
-		for _, invalid := range []Config{
-			{Mode: good.Mode, Listen: good.Listen, LocalURL: good.LocalURL, KeyFile: good.KeyFile, KitshnControlPipe: `\\other\pipe\kitshn-user`, CardID: good.CardID},
-			{Mode: good.Mode, Listen: good.Listen, LocalURL: good.LocalURL, KeyFile: good.KeyFile, KitshnControlPipe: good.KitshnControlPipe},
-			{Mode: good.Mode, Listen: good.Listen, LocalURL: good.LocalURL, KeyFile: good.KeyFile, KitshnControlPipe: good.KitshnControlPipe, KitshnUID: &uid, CardID: good.CardID},
-		} {
-			if err := invalid.Validate(); err == nil {
-				t.Fatalf("accepted invalid Windows router: %+v", invalid)
-			}
+		good.LinkSocket = `\\host\pipe\kitshn-user-link-0000000000000001`
+		if err := good.Validate(); err == nil {
+			t.Fatal("accepted network pipe")
 		}
 	}
 }
@@ -103,21 +102,56 @@ func TestRouterNormalizesAuthenticatedHeaders(t *testing.T) {
 	}
 }
 
+func TestRouterReadsTheCurrentLocalKeyWithoutRestarting(t *testing.T) {
+	var expected atomic.Value
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != expected.Load().(string) {
+			t.Error("router forwarded a stale client key")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer local.Close()
+	path := keyFile(t)
+	g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{syntheticKey, "synthetic-rotated-key"} {
+		expected.Store(key)
+		if err := os.WriteFile(path, []byte(key+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, candidate := range []string{key, "synthetic-wrong-key", syntheticKey} {
+			req := httptest.NewRequest(http.MethodGet, "http://localhost/v1/models", nil)
+			req.Header.Set("X-Api-Key", candidate)
+			w := httptest.NewRecorder()
+			g.ServeHTTP(w, req)
+			want := http.StatusUnauthorized
+			if candidate == key {
+				want = http.StatusNoContent
+			}
+			if w.Code != want {
+				t.Fatalf("key rotation returned %d, want %d", w.Code, want)
+			}
+		}
+	}
+}
+
 func TestGuardLimitsPathsAndStripsAccessHeaders(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("CF-Access-Client-Id") != "" || r.Header.Get("CF-Access-Client-Secret") != "" ||
 			r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "" {
 			t.Error("untrusted identity header reached the upstream")
 		}
-		if r.Header.Get("X-Api-Key") != syntheticKey || r.Header.Get("Cookie") != "session=ok" {
-			t.Error("application authentication or cookie was lost")
+		if r.Header.Get("X-Api-Key") != syntheticKey || r.Header.Get("Cookie") != "" {
+			t.Error("application authentication was lost or a cookie escaped")
 		}
 		w.Header().Add("Set-Cookie", "CF_Authorization=synthetic; Path=/")
 		w.Header().Add("Set-Cookie", "app=ok; Path=/")
 		_, _ = io.WriteString(w, "upstream")
 	}))
 	defer upstream.Close()
-	g, err := New(Config{Mode: "guard", Listen: "127.0.0.1:0", LocalURL: upstream.URL})
+	g, err := newGateway(Config{Mode: "guard", Listen: "127.0.0.1:0", LocalURL: upstream.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,6 +184,7 @@ func unixServer(t *testing.T, handler http.Handler) string {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix sockets are not supported on Windows")
 	}
+	t.Setenv("KITSHN_DAEMON_UID", strconv.Itoa(os.Getuid()))
 	// macOS limits the Unix socket path to 103 bytes; os.TempDir is short even when t.TempDir is not.
 	dir, err := os.MkdirTemp("", "proxy-test-")
 	if err != nil {
@@ -194,7 +229,7 @@ func TestRouterFallsBackWhenLinkCannotOpenBeforeRequest(t *testing.T) {
 		_, _ = w.Write(body)
 	}))
 	defer local.Close()
-	g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), KitshnSocket: socket, KitshnUID: ownUID(), CardID: "live-mac-proxy"})
+	g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), LinkSocket: socket, PreferredMachine: "publisher-123"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,8 +258,8 @@ func TestRouterStreamsSelectsFallbackAndNeverReplaysAnInterruptedRequest(t *test
 	release := make(chan struct{})
 	seen := make(chan string, 2)
 	socket := unixServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Api-Key") != syntheticKey {
-			t.Error("primary did not receive application authentication")
+		if r.Header.Get("X-Api-Key") != "" || r.Header.Get("Authorization") != "" {
+			t.Error("local application authentication escaped to the Kitshn link")
 		}
 		if r.Method == http.MethodGet {
 			if !primaryUp.Load() {
@@ -256,7 +291,7 @@ func TestRouterStreamsSelectsFallbackAndNeverReplaysAnInterruptedRequest(t *test
 		_, _ = io.WriteString(w, "local")
 	}))
 	defer local.Close()
-	g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), KitshnSocket: socket, KitshnUID: ownUID(), CardID: "live-mac-proxy"})
+	g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), LinkSocket: socket, PreferredMachine: "publisher-123"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +304,7 @@ func TestRouterStreamsSelectsFallbackAndNeverReplaysAnInterruptedRequest(t *test
 	if _, err := io.ReadFull(res.Body, first); err != nil || string(first) != "one" {
 		t.Fatalf("first stream chunk %q, %v", first, err)
 	}
-	if got := <-seen; got != "/site/live-mac-proxy/v1/messages?stream=1:hello" {
+	if got := <-seen; got != "/claude-proxy/publisher-123/v1/messages?stream=1:hello" {
 		t.Fatalf("primary path and body: %q", got)
 	}
 	close(release)
@@ -333,7 +368,7 @@ func TestLateProbeDoesNotUndoAConnectionFailure(t *testing.T) {
 		_, _ = io.WriteString(w, "local")
 	}))
 	defer local.Close()
-	g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), KitshnSocket: socket, KitshnUID: ownUID(), CardID: "live-mac-proxy"})
+	g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), LinkSocket: socket, PreferredMachine: "publisher-123"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +404,7 @@ func TestCancelledCallerDoesNotMarkThePrimaryUnhealthy(t *testing.T) {
 	}))
 	local := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	defer local.Close()
-	g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), KitshnSocket: socket, KitshnUID: ownUID(), CardID: "live-mac-proxy"})
+	g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), LinkSocket: socket, PreferredMachine: "publisher-123"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,7 +460,7 @@ func TestInterruptedResponseIsNotReplayed(t *testing.T) {
 		_, _ = io.WriteString(w, "local")
 	}))
 	defer local.Close()
-	g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), KitshnSocket: socket, KitshnUID: ownUID(), CardID: "live-mac-proxy"})
+	g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), LinkSocket: socket, PreferredMachine: "publisher-123"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +483,7 @@ func TestInterruptedResponseIsNotReplayed(t *testing.T) {
 	}
 }
 
-func TestProbeRefusesWrongSocketPeerBeforeSendingCredentials(t *testing.T) {
+func TestProbeRefusesWrongSocketPeerBeforeSendingRequest(t *testing.T) {
 	var reached atomic.Int32
 	socket := unixServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reached.Add(1)
@@ -457,12 +492,58 @@ func TestProbeRefusesWrongSocketPeerBeforeSendingCredentials(t *testing.T) {
 	local := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	defer local.Close()
 	wrongUID := uint32(os.Getuid()) ^ 1
-	g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), KitshnSocket: socket, KitshnUID: &wrongUID, CardID: "live-mac-proxy"})
+	t.Setenv("KITSHN_DAEMON_UID", strconv.FormatUint(uint64(wrongUID), 10))
+	g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), LinkSocket: socket, PreferredMachine: "publisher-123"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	g.Probe(context.Background())
 	if reached.Load() != 0 || g.primaryHealthy() {
 		t.Fatal("sent a probe or selected an untrusted local socket")
+	}
+}
+
+func TestPrimaryLinkFailuresSelectFallbackForTheNextRequestWithoutReplay(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusBadGateway, http.StatusServiceUnavailable} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var primaryPosts, localPosts atomic.Int32
+			socket := unixServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					if r.Header.Get("Kitshn-Audit-Name") != "proxy-probe" {
+						t.Error("probe lacks its History audit name")
+					}
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				primaryPosts.Add(1)
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, "original primary error")
+			}))
+			local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				localPosts.Add(1)
+				_, _ = io.WriteString(w, "local fallback")
+			}))
+			defer local.Close()
+			g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), LinkSocket: socket, PreferredMachine: "publisher-123"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.Probe(context.Background())
+			router := httptest.NewServer(g)
+			defer router.Close()
+			client := &http.Client{Timeout: 3 * time.Second}
+			res := request(t, client, router.URL, "/v1/messages", syntheticKey)
+			body, _ := io.ReadAll(res.Body)
+			_ = res.Body.Close()
+			if res.StatusCode != status || string(body) != "original primary error" || localPosts.Load() != 0 || primaryPosts.Load() != 1 {
+				t.Fatalf("primary failure: status=%d body=%q local=%d primary=%d", res.StatusCode, body, localPosts.Load(), primaryPosts.Load())
+			}
+			res = request(t, client, router.URL, "/v1/messages", syntheticKey)
+			body, _ = io.ReadAll(res.Body)
+			_ = res.Body.Close()
+			if res.StatusCode != http.StatusOK || string(body) != "local fallback" || localPosts.Load() != 1 || primaryPosts.Load() != 1 {
+				t.Fatal("the next request did not select the local pool")
+			}
+		})
 	}
 }

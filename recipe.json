@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "core": {
+    "version": "8.0.48",
+    "executable": "bin/cli-proxy-api{suffix}",
+    "config": "config.yaml",
+    "arguments": ["-config", "{data}/config.yaml"]
+  },
+  "gateway": {
+    "executable": "bin/proxy-gateway{suffix}",
+    "arguments": ["-data-dir", "{data}", "-kitshn", "{kitshn}"]
+  },
+  "platforms": {
+    "darwin": {
+      "supervisor": "launchd",
+      "service": "ai.t3.claude-proxy-kitshn-guard",
+      "coreService": "ai.t3.claude-proxy",
+      "suffix": ""
+    },
+    "linux": {
+      "supervisor": "systemd-user",
+      "service": "t3-claude-proxy-router",
+      "coreService": "t3-claude-proxy",
+      "suffix": ""
+    },
+    "windows": {
+      "supervisor": "task-scheduler",
+      "service": "T3 Claude Proxy Gateway",
+      "coreService": "T3 Claude Local Proxy",
+      "suffix": ".exe"
+    }
+  }
+}
