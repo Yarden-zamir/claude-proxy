@@ -1,0 +1,358 @@
+// Package service runs one portable gateway. Kitshn desired state chooses its
+// role and placement; OAuth and application keys remain in the local data dir.
+package service
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/Yarden-zamir/claude-proxy/internal/gateway"
+	"github.com/Yarden-zamir/claude-proxy/internal/kitshn"
+	"github.com/Yarden-zamir/claude-proxy/internal/placement"
+)
+
+type handlerBox struct{ handler http.Handler }
+
+var errListenerStopped = errors.New("proxy listener stopped unexpectedly")
+
+type cachedPlacement struct {
+	MachineID string          `json:"machineId"`
+	Parts     placement.Parts `json:"parts"`
+}
+
+type Service struct {
+	dataDir    string
+	kitshnCLI  string
+	instance   string
+	clientPath string
+	access     *kitshn.Access
+	handler    atomic.Pointer[handlerBox]
+	server     *http.Server
+	listener   net.Listener
+	listenAddr string
+	probeStop  context.CancelFunc
+	lastState  placement.State
+	lastLink   string
+	lastParts  placement.Parts
+	machineID  string
+	configured bool
+	serveError chan error
+	listen     func(string, string) (net.Listener, error)
+}
+
+func New(dataDir, kitshnCLI string) (*Service, error) {
+	if !filepath.IsAbs(dataDir) || !filepath.IsAbs(kitshnCLI) {
+		return nil, errors.New("data directory and Kitshn executable must be absolute paths")
+	}
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		return nil, err
+	}
+	instance, err := loadInstance(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	return &Service{dataDir: dataDir, kitshnCLI: kitshnCLI, instance: instance, clientPath: filepath.Join(home, ".claude", "settings.json"), access: kitshn.NewAccess(), listen: net.Listen, serveError: make(chan error, 1)}, nil
+}
+
+func loadInstance(dataDir string) (string, error) {
+	path := filepath.Join(dataDir, "provider-instance")
+	if data, err := os.ReadFile(path); err == nil {
+		value := strings.TrimSpace(string(data))
+		if decoded, err := hex.DecodeString(value); err != nil || len(decoded) != 16 {
+			return "", errors.New("invalid local provider instance")
+		}
+		return value, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	value := hex.EncodeToString(random[:])
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return loadInstance(dataDir)
+	}
+	if err != nil {
+		return "", err
+	}
+	_, err = f.WriteString(value + "\n")
+	closeErr := f.Close()
+	if err != nil {
+		return "", err
+	}
+	return value, closeErr
+}
+
+func (s *Service) Run(ctx context.Context) error {
+	defer s.stop()
+	// This is an availability cache, never an access grant. A publisher still
+	// rejects all calls until the live daemon verifies the visitor.
+	if data, err := os.ReadFile(filepath.Join(s.dataDir, "placement-cache.json")); err == nil {
+		var cached cachedPlacement
+		if len(data) <= 256*1024 && json.Unmarshal(data, &cached) == nil {
+			if err := s.apply(ctx, cached.Parts, cached.MachineID, ""); err != nil {
+				log.Print("cached proxy placement could not start")
+			}
+		}
+	}
+	delay := time.Second
+	for ctx.Err() == nil {
+		if err := s.connected(ctx); err != nil && ctx.Err() == nil {
+			if errors.Is(err, errListenerStopped) {
+				return err
+			}
+			log.Print("Kitshn provider connection unavailable")
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case err := <-s.serveError:
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+		if delay < 15*time.Second {
+			delay *= 2
+		}
+	}
+	return nil
+}
+
+func (s *Service) connected(ctx context.Context) error {
+	client, err := kitshn.Start(ctx, s.kitshnCLI)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	defer s.access.Disconnect(client)
+	requestContext, cancel := context.WithTimeout(ctx, 10*time.Second)
+	registration, err := client.Register(requestContext, s.instance)
+	cancel()
+	if err != nil {
+		return err
+	}
+	if err := s.access.Connect(client, registration.IdentityHeaders); err != nil {
+		return err
+	}
+	parts := registration.Saved.Desired[placement.Kind]
+	// Installation may seed this machine once. Once Kitshn has any machine part,
+	// including {}, that state wins and the installer cannot overwrite it.
+	seed := filepath.Join(s.dataDir, "initial-placement.json")
+	if len(parts.Machine) == 0 || strings.TrimSpace(string(parts.Machine)) == "null" {
+		if initial, err := os.ReadFile(seed); err == nil {
+			if _, err := placement.Parse(placement.Parts{Machine: initial}); err != nil {
+				return err
+			}
+			requestContext, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err = client.SetMachine(requestContext, initial)
+			cancel()
+			if err != nil {
+				return err
+			}
+			// Apply only the desired event from Kitshn, not the local seed.
+			if err := os.Remove(seed); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	} else if err := os.Remove(seed); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	link := ""
+	if registration.LinkSocket != nil {
+		link = *registration.LinkSocket
+	}
+	if err := s.sync(ctx, client, parts, registration.Machine.ID, link); err != nil {
+		return err
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-s.serveError:
+			return err
+		case <-client.Done():
+			// New local turns can fall back immediately. Existing publishing
+			// streams end through Access.Disconnect above.
+			_ = s.apply(ctx, s.lastParts, s.machineID, "")
+			return kitshn.ErrDisconnected
+		case event := <-client.Events():
+			switch event.Type {
+			case "grants-changed":
+				s.access.Changed(client)
+			case "sync":
+				if event.Paused {
+					s.access.Changed(client)
+				}
+			case "desired":
+				if event.Kind == placement.Kind {
+					if err := s.sync(ctx, client, event.State, registration.Machine.ID, link); err != nil {
+						log.Print("proxy placement update could not complete")
+					} else {
+						parts = event.State
+					}
+				}
+			}
+		}
+	}
+}
+
+func (s *Service) sync(ctx context.Context, client *kitshn.Client, parts placement.Parts, machineID, link string) error {
+	if err := s.apply(ctx, parts, machineID, link); err != nil {
+		return err
+	}
+	requestContext, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if s.lastState.Enabled && s.lastState.Role == "publish" {
+		return client.Publish(requestContext, s.lastState.ListenPort)
+	}
+	return client.Withdraw(requestContext)
+}
+
+func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, link string) error {
+	state, err := placement.Parse(parts)
+	if err != nil {
+		return err
+	}
+	if err := state.ValidateFor(machineID); err != nil {
+		return err
+	}
+	if s.configured && state == s.lastState && link == s.lastLink && machineID == s.machineID {
+		return nil
+	}
+	if !state.Enabled {
+		s.stop()
+		s.lastState, s.lastLink, s.configured = state, link, true
+		s.lastParts, s.machineID = parts, machineID
+		s.remember(parts, machineID)
+		return nil
+	}
+	config := gateway.Config{Mode: "router", Listen: fmt.Sprintf("127.0.0.1:%d", state.ListenPort), LocalURL: fmt.Sprintf("http://127.0.0.1:%d", state.ProxyPort), KeyFile: filepath.Join(s.dataDir, "client-key")}
+	var handler http.Handler
+	var router *gateway.Gateway
+	if state.Role == "publish" {
+		config.Mode, config.KeyFile = "guard", ""
+		handler, err = gateway.NewPublisher(config, filepath.Join(s.dataDir, "client-key"), s.access)
+	} else {
+		if state.Role == "client" && link != "" {
+			config.LinkSocket, config.PreferredMachine, config.ProbeIntervalSeconds = link, state.PreferredMachine, state.ProbeIntervalSeconds
+		}
+		router, err = gateway.New(config)
+		handler = router
+	}
+	if err != nil {
+		return err
+	}
+	var listener net.Listener
+	if s.server == nil || s.listenAddr != config.Listen {
+		listener, err = s.listen("tcp", config.Listen)
+		if err != nil {
+			return errors.New("cannot bind proxy listener; another service may use the port")
+		}
+	}
+	baseURL := "http://" + config.Listen
+	if state.Role == "publish" {
+		baseURL = config.LocalURL
+	}
+	if err := configureClient(s.clientPath, s.dataDir, baseURL); err != nil {
+		if listener != nil {
+			_ = listener.Close()
+		}
+		return err
+	}
+	if listener != nil {
+		s.stop()
+		s.listener, s.listenAddr = listener, config.Listen
+		s.server = &http.Server{Handler: http.HandlerFunc(s.serve), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
+		server := s.server
+		go func() {
+			if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				select {
+				case s.serveError <- errListenerStopped:
+				default:
+				}
+			}
+		}()
+	}
+	if s.probeStop != nil {
+		s.probeStop()
+	}
+	s.handler.Store(&handlerBox{handler})
+	if router != nil {
+		probeContext, cancel := context.WithCancel(ctx)
+		s.probeStop = cancel
+		go router.RunProbes(probeContext)
+	}
+	s.lastState, s.lastLink, s.configured = state, link, true
+	s.lastParts, s.machineID = parts, machineID
+	s.remember(parts, machineID)
+	return nil
+}
+
+func (s *Service) remember(parts placement.Parts, machineID string) {
+	// Kitshn is authoritative. A failed availability-cache write must not stop
+	// publishing/withdrawal after the live assignment has already been applied.
+	if err := s.cache(parts, machineID); err != nil {
+		log.Print("proxy placement cache could not be saved")
+	}
+}
+
+func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
+	if box := s.handler.Load(); box != nil {
+		box.handler.ServeHTTP(w, r)
+	} else {
+		http.Error(w, "Proxy unavailable", http.StatusServiceUnavailable)
+	}
+}
+
+func (s *Service) stop() {
+	if s.probeStop != nil {
+		s.probeStop()
+		s.probeStop = nil
+	}
+	if s.server != nil {
+		_ = s.server.Close()
+		s.server, s.listener = nil, nil
+	}
+	s.handler.Store(nil)
+}
+
+func (s *Service) cache(parts placement.Parts, machineID string) error {
+	data, err := json.Marshal(cachedPlacement{machineID, parts})
+	if err != nil {
+		return err
+	}
+	temporary, err := os.CreateTemp(s.dataDir, ".placement-cache-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temporary.Name())
+	_, writeErr := temporary.Write(data)
+	closeErr := temporary.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(temporary.Name(), filepath.Join(s.dataDir, "placement-cache.json"))
+}

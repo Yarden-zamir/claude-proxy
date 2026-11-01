@@ -275,3 +275,29 @@ func (c *Client) Check(ctx context.Context, headers map[string]string) (CheckRes
 	}
 	return answer.Results[0], nil
 }
+
+func (c *Client) SetMachine(ctx context.Context, value json.RawMessage) error {
+	_, err := c.Call(ctx, "desired-set", map[string]any{
+		"provider": Provider, "kind": placement.Kind, "part": "machine", "value": value,
+	})
+	return err
+}
+
+func (c *Client) Publish(ctx context.Context, port int) error {
+	raw, err := c.Call(ctx, "upsert", map[string]any{"provider": Provider, "resources": []any{
+		map[string]any{"id": Resource, "kind": "claude-proxy.endpoint", "name": "Claude proxy", "status": "running", "site": map[string]int{"port": port}},
+	}})
+	if err != nil {
+		return err
+	}
+	var answer struct{ Problems []json.RawMessage }
+	if json.Unmarshal(raw, &answer) != nil || len(answer.Problems) != 0 {
+		return errors.New("Kitshn did not accept the proxy resource")
+	}
+	return nil
+}
+
+func (c *Client) Withdraw(ctx context.Context) error {
+	_, err := c.Call(ctx, "remove", map[string]any{"provider": Provider, "ids": []string{Resource}})
+	return err
+}

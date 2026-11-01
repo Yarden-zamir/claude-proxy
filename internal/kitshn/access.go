@@ -29,6 +29,12 @@ type Grant struct {
 	headers map[string]string
 }
 
+func (g Grant) StripIdentity(headers http.Header) {
+	for name := range g.headers {
+		headers.Del(name)
+	}
+}
+
 type accessSnapshot struct {
 	client  *Client
 	headers []string

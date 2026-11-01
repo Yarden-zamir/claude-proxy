@@ -1,0 +1,6 @@
+{
+  "enabled": true,
+  "role": "local",
+  "proxyPort": 8318,
+  "listenPort": 8317
+}

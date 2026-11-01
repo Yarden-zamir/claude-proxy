@@ -1,6 +1,6 @@
 name: build platform artifacts
 
-# No deploy is triggered. Kitshn's native-service lifecycle is not implemented yet.
+# Builds portable bundles only. Installation and Kitshn placement are separate.
 on:
   workflow_dispatch:
 

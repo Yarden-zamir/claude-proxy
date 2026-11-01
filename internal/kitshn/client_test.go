@@ -130,3 +130,21 @@ func TestIdentityReplyMustMatchTheRequestedKey(t *testing.T) {
 		t.Fatal("accepted another identity's access result")
 	}
 }
+
+func TestDroppedPublishingResourceIsNotReportedAsSuccess(t *testing.T) {
+	c, daemon := pipeClient(t)
+	finished := make(chan error, 1)
+	go func() { finished <- c.Publish(context.Background(), 18318) }()
+	var request struct{ ID string }
+	if err := json.NewDecoder(daemon).Decode(&request); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewEncoder(daemon).Encode(map[string]any{
+		"id": request.ID, "type": "upsert", "problems": []any{map[string]string{"reason": "synthetic rejection"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-finished; err == nil {
+		t.Fatal("a dropped resource was reported as a published endpoint")
+	}
+}
