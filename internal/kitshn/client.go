@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
 	"strconv"
@@ -161,8 +162,17 @@ func (c *Client) Call(ctx context.Context, kind string, fields map[string]any) (
 	}
 	select {
 	case raw := <-reply:
-		var answer struct{ Type string }
-		if json.Unmarshal(raw, &answer) != nil || answer.Type != kind {
+		var answer struct {
+			Type  string
+			Error string
+		}
+		if json.Unmarshal(raw, &answer) != nil {
+			return nil, errors.New("Kitshn refused the request")
+		}
+		if answer.Type == "error" && answer.Error != "" {
+			return nil, fmt.Errorf("Kitshn refused the request: %s", answer.Error)
+		}
+		if answer.Type != kind {
 			return nil, errors.New("Kitshn refused the request")
 		}
 		return raw, nil

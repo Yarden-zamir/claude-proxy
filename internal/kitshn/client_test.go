@@ -191,3 +191,35 @@ func TestReceivedLinesExtendTheDaemonGracePeriod(t *testing.T) {
 		t.Fatal("watchdog did not resume after the daemon went silent")
 	}
 }
+
+func TestConditionalInitializationPreservesOnlyTheDaemonRefusalReason(t *testing.T) {
+	for _, test := range []struct {
+		name, replyType, reason, want string
+	}{
+		{"registration race", "error", "the kind claude-proxy.settings has no desired state (K-709)", "Kitshn refused the request: the kind claude-proxy.settings has no desired state (K-709)"},
+		{"empty reason", "error", "", "Kitshn refused the request"},
+		{"unexpected reply", "other", "unrelated error field", "Kitshn refused the request"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c, daemon := pipeClient(t)
+			finished := make(chan error, 1)
+			go func() {
+				_, err := c.InitMachine(context.Background(), json.RawMessage(`{"enabled":true}`))
+				finished <- err
+			}()
+			var request struct{ ID string }
+			if err := json.NewDecoder(daemon).Decode(&request); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.NewEncoder(daemon).Encode(map[string]any{
+				"id": request.ID, "type": test.replyType, "error": test.reason,
+				"unrelated": "synthetic-private-field",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-finished; err == nil || err.Error() != test.want {
+				t.Fatalf("wanted %q, got %v", test.want, err)
+			}
+		})
+	}
+}
