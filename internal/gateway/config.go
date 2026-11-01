@@ -94,8 +94,8 @@ func (c Config) Validate() error {
 			return errors.New("Kitshn socket peer verification is not implemented on this platform")
 		}
 	}
-	if c.ProbeIntervalSeconds < 0 || c.ProbeIntervalSeconds > 300 {
-		return errors.New("probe_interval_seconds must be between 0 and 300")
+	if c.ProbeIntervalSeconds < 0 || c.ProbeIntervalSeconds > 300 || (c.ProbeIntervalSeconds > 0 && c.ProbeIntervalSeconds < 60) {
+		return errors.New("probe_interval_seconds must be 0 or between 60 and 300")
 	}
 	return nil
 }
@@ -113,7 +113,7 @@ func validLinkPipe(path string) bool {
 
 func (c Config) probeInterval() time.Duration {
 	if c.ProbeIntervalSeconds == 0 {
-		return 10 * time.Second
+		return 60 * time.Second
 	}
 	return time.Duration(c.ProbeIntervalSeconds) * time.Second
 }

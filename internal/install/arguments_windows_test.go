@@ -30,6 +30,8 @@ func TestWindowsTaskUpdateRestartsOnlyTheGateway(t *testing.T) {
 	fixture := `
 function Get-ScheduledTask { [pscustomobject]@{ Actions=@([pscustomobject]@{Execute='old.exe';Arguments='old'}); State='Running' } }
 function Test-Path { $true }
+function Get-CimInstance { }
+function Enable-ScheduledTask { }
 function New-ScheduledTaskAction { }
 function New-ScheduledTaskTrigger { }
 function New-ScheduledTaskPrincipal { }

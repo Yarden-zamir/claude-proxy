@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Yarden-zamir/claude-proxy/internal/coreconfig"
 	"github.com/Yarden-zamir/claude-proxy/internal/gateway"
 	"github.com/Yarden-zamir/claude-proxy/internal/kitshn"
 	"github.com/Yarden-zamir/claude-proxy/internal/placement"
@@ -37,6 +38,7 @@ type Service struct {
 	kitshnCLI  string
 	instance   string
 	clientPath string
+	corePort   int
 	access     *kitshn.Access
 	handler    atomic.Pointer[handlerBox]
 	server     *http.Server
@@ -67,7 +69,8 @@ func New(dataDir, kitshnCLI string) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Service{dataDir: dataDir, kitshnCLI: kitshnCLI, instance: instance, clientPath: filepath.Join(home, ".claude", "settings.json"), access: kitshn.NewAccess(), listen: net.Listen, serveError: make(chan error, 1)}, nil
+	core, _ := os.ReadFile(filepath.Join(dataDir, "config.yaml"))
+	return &Service{dataDir: dataDir, kitshnCLI: kitshnCLI, instance: instance, clientPath: filepath.Join(home, ".claude", "settings.json"), corePort: coreconfig.Port(core), access: kitshn.NewAccess(), listen: net.Listen, serveError: make(chan error, 1)}, nil
 }
 
 func loadInstance(dataDir string) (string, error) {
@@ -164,15 +167,16 @@ func (s *Service) connected(ctx context.Context) error {
 				return err
 			}
 			requestContext, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err = client.SetMachine(requestContext, initial)
+			_, err = client.InitMachine(requestContext, initial)
 			cancel()
 			if err != nil {
+				// Older daemons refuse the new message type. Keep local fallback and
+				// retry on reconnect, without overwriting state or losing this session.
+				log.Print("Kitshn could not conditionally initialize proxy placement")
+			} else if err := os.Remove(seed); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
-			// Apply only the desired event from Kitshn, not the local seed.
-			if err := os.Remove(seed); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
+			// Apply only the desired event from Kitshn, never the local seed.
 		}
 	} else if err := os.Remove(seed); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -182,7 +186,9 @@ func (s *Service) connected(ctx context.Context) error {
 		link = *registration.LinkSocket
 	}
 	if err := s.sync(ctx, client, parts, registration.Machine.ID, link); err != nil {
-		return err
+		// Keep the authenticated session and last good placement. A bad shared
+		// value or transient report failure must not disconnect every machine.
+		log.Print("proxy placement update could not complete")
 	}
 	for {
 		select {
@@ -191,6 +197,9 @@ func (s *Service) connected(ctx context.Context) error {
 		case err := <-s.serveError:
 			return err
 		case <-client.Done():
+			if ctx.Err() != nil {
+				return nil
+			}
 			// New local turns can fall back immediately. Existing publishing
 			// streams end through Access.Disconnect above.
 			_ = s.apply(ctx, s.lastParts, s.machineID, "")
@@ -217,9 +226,11 @@ func (s *Service) connected(ctx context.Context) error {
 }
 
 func (s *Service) sync(ctx context.Context, client *kitshn.Client, parts placement.Parts, machineID, link string) error {
-	if err := s.apply(ctx, parts, machineID, link); err != nil {
-		return err
-	}
+	applyErr := s.apply(ctx, parts, machineID, link)
+	return errors.Join(applyErr, s.report(ctx, client))
+}
+
+func (s *Service) report(ctx context.Context, client *kitshn.Client) error {
 	requestContext, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if s.lastState.Enabled && s.lastState.Role == "publish" {
@@ -240,11 +251,22 @@ func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, l
 		return nil
 	}
 	if !state.Enabled {
+		// Disabled placement stops sharing/routing; local Claude can keep using
+		// its independently supervised core, including after a cached restart.
+		var clientErr error
+		if s.corePort > 0 && s.corePort <= 65535 {
+			if err := configureClient(s.clientPath, s.dataDir, fmt.Sprintf("http://127.0.0.1:%d", s.corePort)); err != nil {
+				clientErr = err
+			}
+		}
 		s.stop()
 		s.lastState, s.lastLink, s.configured = state, link, true
 		s.lastParts, s.machineID = parts, machineID
 		s.remember(parts, machineID)
-		return nil
+		if clientErr != nil {
+			s.configured = false
+		}
+		return clientErr
 	}
 	config := gateway.Config{Mode: "router", Listen: fmt.Sprintf("127.0.0.1:%d", state.ListenPort), LocalURL: fmt.Sprintf("http://127.0.0.1:%d", state.ProxyPort), KeyFile: filepath.Join(s.dataDir, "client-key")}
 	var handler http.Handler
@@ -303,6 +325,7 @@ func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, l
 		go router.RunProbes(probeContext)
 	}
 	s.lastState, s.lastLink, s.configured = state, link, true
+	s.corePort = state.ProxyPort
 	s.lastParts, s.machineID = parts, machineID
 	s.remember(parts, machineID)
 	return nil

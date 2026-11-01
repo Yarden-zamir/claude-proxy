@@ -143,8 +143,8 @@ func TestGuardLimitsPathsAndStripsAccessHeaders(t *testing.T) {
 			r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "" {
 			t.Error("untrusted identity header reached the upstream")
 		}
-		if r.Header.Get("X-Api-Key") != syntheticKey || r.Header.Get("Cookie") != "session=ok" {
-			t.Error("application authentication or cookie was lost")
+		if r.Header.Get("X-Api-Key") != syntheticKey || r.Header.Get("Cookie") != "" {
+			t.Error("application authentication was lost or a cookie escaped")
 		}
 		w.Header().Add("Set-Cookie", "CF_Authorization=synthetic; Path=/")
 		w.Header().Add("Set-Cookie", "app=ok; Path=/")
@@ -500,5 +500,50 @@ func TestProbeRefusesWrongSocketPeerBeforeSendingRequest(t *testing.T) {
 	g.Probe(context.Background())
 	if reached.Load() != 0 || g.primaryHealthy() {
 		t.Fatal("sent a probe or selected an untrusted local socket")
+	}
+}
+
+func TestPrimaryLinkFailuresSelectFallbackForTheNextRequestWithoutReplay(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusBadGateway, http.StatusServiceUnavailable} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var primaryPosts, localPosts atomic.Int32
+			socket := unixServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					if r.Header.Get("Kitshn-Audit-Name") != "proxy-probe" {
+						t.Error("probe lacks its History audit name")
+					}
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				primaryPosts.Add(1)
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, "original primary error")
+			}))
+			local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				localPosts.Add(1)
+				_, _ = io.WriteString(w, "local fallback")
+			}))
+			defer local.Close()
+			g, err := New(Config{Mode: "router", Listen: "127.0.0.1:0", LocalURL: local.URL, KeyFile: keyFile(t), LinkSocket: socket, PreferredMachine: "publisher-123"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.Probe(context.Background())
+			router := httptest.NewServer(g)
+			defer router.Close()
+			client := &http.Client{Timeout: 3 * time.Second}
+			res := request(t, client, router.URL, "/v1/messages", syntheticKey)
+			body, _ := io.ReadAll(res.Body)
+			_ = res.Body.Close()
+			if res.StatusCode != status || string(body) != "original primary error" || localPosts.Load() != 0 || primaryPosts.Load() != 1 {
+				t.Fatalf("primary failure: status=%d body=%q local=%d primary=%d", res.StatusCode, body, localPosts.Load(), primaryPosts.Load())
+			}
+			res = request(t, client, router.URL, "/v1/messages", syntheticKey)
+			body, _ = io.ReadAll(res.Body)
+			_ = res.Body.Close()
+			if res.StatusCode != http.StatusOK || string(body) != "local fallback" || localPosts.Load() != 1 || primaryPosts.Load() != 1 {
+				t.Fatal("the next request did not select the local pool")
+			}
+		})
 	}
 }

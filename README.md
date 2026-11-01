@@ -13,14 +13,14 @@ it does not require a new Kitshn deployment DSL or a new relay.
 | Platform | Core and gateway supervision |
 | --- | --- |
 | macOS | launchd user agents |
-| Linux | systemd user services; enable linger for operation after logout |
-| Windows | Task Scheduler under the signed-in user; starts again at logon |
+| Linux | systemd user services; requires linger to be enabled for this user |
+| Windows | headless Task Scheduler tasks under the signed-in user; logon and 5-minute watchdog |
 
 Kitshn's existing protocol-2 desired state, kind `claude-proxy.settings`, holds placement:
 
 | Part | Accepted fields |
 | --- | --- |
-| Shared | `probeIntervalSeconds` (1–300; default 10) |
+| Shared | `probeIntervalSeconds` (60–300; default 60) |
 | Machine | `enabled`, `role`, `listenPort`, `proxyPort`, `preferredMachine` |
 
 Machine state is disabled by default. Roles are `local`, `publish` and `client`. Only a client selects a preferred
@@ -50,10 +50,13 @@ Publishing creates a card in the tray. The owner must place it and approve acces
 only the intended machine members. The installer does not create grants or move cards. If an old manual exposure
 already claims the service, remove that exposure before adopting the provider.
 
-Grant expiry, revocation and daemon disconnect cancel active publishing streams. Requests that may already have
+Grant expiry, revocation, daemon disconnect and a silent daemon past its advertised `graceMs` cancel active
+publishing streams. Requests that may already have
 reached a publisher are never automatically replayed locally. A sudden outage can fail a request before the next
 probe, and an interrupted stream must be retried by its caller. A failed socket open before any request is sent can
-fall back immediately. A disconnected client also falls back locally. A disconnected publisher refuses access.
+fall back immediately. Link responses of 403, 502 or 503 select local fallback for the next request while preserving
+the original response. Probes use a 60–300 second interval and the `proxy-probe` audit name. A disconnected client also
+falls back locally. A disconnected publisher refuses access.
 
 The Kitshn Worker and Cloudflare carry prompt traffic and belong to its trust boundary. Claude OAuth credentials and
 proxy application keys do not travel through the link. The gateway does not log bodies, keys, identity headers or
@@ -90,21 +93,28 @@ The installer detects the core's port from its existing configuration; `-proxy-p
 defaults to 8317 for local/client roles and 18318 for publishing. Use `-listen-port` when needed; core and gateway
 ports must differ. The data directory defaults to `~/.local/share/t3-claude-proxy` on every platform.
 
-Those role flags seed Kitshn once through provider `desired-set`. Existing machine state, including `{}`, wins over
-installation flags. Subsequent changes belong in Kitshn. A local `placement-cache.json` allows fallback after a
+Those role flags seed Kitshn once through atomic provider `desired-init`. Existing machine state, including `{}` or a
+concurrent owner disable, wins over installation flags. An older Kitshn version refuses initialization safely; the
+provider retains local fallback and retries after reconnecting to a supporting version. Subsequent changes belong in Kitshn. A local `placement-cache.json` allows fallback after a
 restart while the daemon is unavailable; it never authorizes a caller.
 
-Installation backs up existing service definitions, starts a missing core, and updates the gateway's user service.
-An already-running core is kept alive so existing Claude requests continue. Versioned gateway executables permit
+Installation preserves an existing core service definition, starts a stopped or missing core, backs up the first
+gateway service definition, and updates that gateway service. An already-running core stays alive so existing Claude
+requests continue. Explicit `-install` enables the persistent services, including a previously disabled core; it
+reports that change. On Linux it refuses installation unless `loginctl` already reports `Linger=yes`; it never
+changes linger authorization. Versioned gateway executables permit
 Windows updates while the old executable runs. Old binaries and private backups remain available for rollback.
 
 The provider updates only user-level Claude `apiKeyHelper` and `env.ANTHROPIC_BASE_URL`, preserving other preferences
 and settings symlinks. It keeps the original in `claude-settings.before-provider.json`, outside the repository.
 Project settings can override the user-level values. T3 services and settings are not restarted or edited.
 
+`-uninstall -data-dir /absolute/path/to/private-proxy-data` removes the gateway service, restores its first service
+backup when present, and restores only the two owned Claude keys from the first settings backup. Later unrelated
+preferences survive. The core keeps running; local accounts, keys, backups and versioned executables remain.
+
 The local proxy is a dependency of new Claude turns. If it stops, turns fail until the supervisor restores it.
-Disabling placement stops the gateway; it does not restore old Claude settings. To stop using the proxy, restore the
-two client settings from the private backup deliberately.
+Disabling placement stops the gateway and points Claude at its independently supervised local core.
 
 For an explicitly configured local-only router, `-config /absolute/path/to/router.json` remains available. See
 [`examples/standalone-local.example.json`](examples/standalone-local.example.json). Provider mode is the supported path

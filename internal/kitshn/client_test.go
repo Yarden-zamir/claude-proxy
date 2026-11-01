@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 )
 
 func pipeClient(t *testing.T) (*Client, net.Conn) {
@@ -146,5 +147,47 @@ func TestDroppedPublishingResourceIsNotReportedAsSuccess(t *testing.T) {
 	}
 	if err := <-finished; err == nil {
 		t.Fatal("a dropped resource was reported as a published endpoint")
+	}
+}
+
+func TestSilentDaemonEndsPendingCallsEvenWithAnOpenPipe(t *testing.T) {
+	c, daemon := pipeClient(t)
+	go c.watchdog(80 * time.Millisecond)
+	finished := make(chan error, 1)
+	go func() { _, err := c.Call(context.Background(), "check", nil); finished <- err }()
+	var request any
+	if err := json.NewDecoder(daemon).Decode(&request); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-finished:
+		if !errors.Is(err, ErrDisconnected) {
+			t.Fatalf("silent daemon returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("silent daemon kept a pending check alive")
+	}
+}
+
+func TestReceivedLinesExtendTheDaemonGracePeriod(t *testing.T) {
+	c, daemon := pipeClient(t)
+	go c.watchdog(200 * time.Millisecond)
+	encoder := json.NewEncoder(daemon)
+	for i := 0; i < 6; i++ {
+		if err := encoder.Encode(map[string]any{"type": "future-event"}); err != nil {
+			t.Fatal(err)
+		}
+		timer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-c.Done():
+			timer.Stop()
+			t.Fatal("active daemon was disconnected")
+		case <-timer.C:
+		}
+	}
+	select {
+	case <-c.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchdog did not resume after the daemon went silent")
 	}
 }

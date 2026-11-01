@@ -14,13 +14,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"unicode/utf16"
 
 	recipe "github.com/Yarden-zamir/claude-proxy"
+	"github.com/Yarden-zamir/claude-proxy/internal/coreconfig"
 	"github.com/Yarden-zamir/claude-proxy/internal/placement"
 )
 
@@ -54,7 +54,14 @@ func Apply(options Options) error {
 		return errors.New("the existing local proxy configuration is missing")
 	}
 	if options.ProxyPort == 0 {
-		options.ProxyPort = corePort(config)
+		options.ProxyPort = coreconfig.Port(config)
+	}
+	if platform.Supervisor == "systemd-user" {
+		if err := requireLinger(func() ([]byte, error) {
+			return exec.Command("loginctl", "show-user", strconv.Itoa(os.Getuid()), "--property=Linger", "--value").Output()
+		}); err != nil {
+			return err
+		}
 	}
 	if _, err := os.Stat(filepath.Join(options.DataDir, "provider-instance")); errors.Is(err, os.ErrNotExist) {
 		seed := map[string]any{"enabled": true, "role": options.Role, "proxyPort": options.ProxyPort}
@@ -118,6 +125,14 @@ func Apply(options Options) error {
 	return os.WriteFile(filepath.Join(options.DataDir, "installed-gateway.sha256"), []byte(digest+"\n"), 0600)
 }
 
+func requireLinger(query func() ([]byte, error)) error {
+	value, err := query()
+	if err != nil || strings.TrimSpace(string(value)) != "yes" {
+		return errors.New("Linux user services require loginctl Linger=yes; enable linger for this user before installing")
+	}
+	return nil
+}
+
 func applyNative(platform recipe.Platform, executable string, arguments []string, dataDir string, changed, canRestart bool) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -131,7 +146,7 @@ func applyUserService(home string, platform recipe.Platform, executable string, 
 	case "launchd":
 		path := filepath.Join(home, "Library", "LaunchAgents", platform.Service+".plist")
 		unit := launchdUnit(platform.Service, executable, arguments, dataDir)
-		written, err := writeUnit(path, unit, dataDir)
+		written, err := installUnit(path, unit, dataDir, canRestart)
 		if err != nil {
 			return err
 		}
@@ -156,15 +171,19 @@ func applyUserService(home string, platform recipe.Platform, executable string, 
 		}
 	case "systemd-user":
 		path := filepath.Join(home, ".config", "systemd", "user", platform.Service+".service")
-		written, err := writeUnit(path, systemdUnit(executable, arguments), dataDir)
+		written, err := installUnit(path, systemdUnit(executable, arguments), dataDir, canRestart)
 		if err != nil {
 			return err
 		}
 		if err := command("systemctl", "--user", "daemon-reload"); err != nil {
 			return err
 		}
+		wasEnabled := command("systemctl", "--user", "is-enabled", platform.Service+".service") == nil
 		if err := command("systemctl", "--user", "enable", platform.Service+".service"); err != nil {
 			return err
+		}
+		if !canRestart && !written && !wasEnabled {
+			fmt.Fprintln(os.Stderr, "enabled the core unit, which was disabled")
 		}
 		action := "start"
 		if canRestart && (written || changed) {
@@ -189,17 +208,17 @@ func applyUserService(home string, platform recipe.Platform, executable string, 
 	return nil
 }
 
-func corePort(data []byte) int {
-	var config struct{ Port int }
-	if json.Unmarshal(data, &config) == nil && config.Port != 0 {
-		return config.Port
+// Existing core units belong to their current owner. Adoption only enables
+// and starts them; the recipe supplies a definition only when one is missing.
+func installUnit(path, contents, dataDir string, replace bool) (bool, error) {
+	if !replace {
+		if _, err := os.Lstat(path); err == nil {
+			return false, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
 	}
-	match := regexp.MustCompile(`(?m)^\s*port:\s*([0-9]+)\s*(?:#.*)?$`).FindSubmatch(data)
-	if len(match) == 2 {
-		port, _ := strconv.Atoi(string(match[1]))
-		return port
-	}
-	return 0
+	return writeUnit(path, contents, dataDir)
 }
 
 func writeUnit(path, contents, dataDir string) (bool, error) {
@@ -301,20 +320,43 @@ func windowsTaskScript(name, executable string, args []string, dataDir string, c
 	for _, arg := range args {
 		encodedArgs = append(encodedArgs, windowsArgument(arg))
 	}
-	arguments := strings.Join(encodedArgs, " ")
-	restart := "$false"
+	arguments := "--headless " + windowsArgument(executable)
+	if len(encodedArgs) > 0 {
+		arguments += " " + strings.Join(encodedArgs, " ")
+	}
+	restart, replace := "$false", "$false"
 	if canRestart {
+		replace = "$true"
 		restart = "$different"
 		if changed {
 			restart = "$true"
 		}
 	}
-	script := "$ErrorActionPreference='Stop'\n$name=" + ps(name) + "\n$exe=" + ps(executable) + "\n$arguments=" + ps(arguments) + "\n" +
+	backup := ps(filepath.Join(dataDir, "before-provider-"+name+".xml"))
+	return "$ErrorActionPreference='Stop'\n$name=" + ps(name) + "\n$arguments=" + ps(arguments) + "\n" +
 		"$old=Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue\n" +
-		"$different=(!$old) -or ($old.Actions[0].Execute -ne $exe) -or ($old.Actions[0].Arguments -ne $arguments)\n" +
-		"if($old -and !(Test-Path -LiteralPath " + ps(filepath.Join(dataDir, "before-provider-"+name+".xml")) + ")){Export-ScheduledTask -TaskName $name | Set-Content -LiteralPath " + ps(filepath.Join(dataDir, "before-provider-"+name+".xml")) + "}\n" +
-		"if($different){$who=[Security.Principal.WindowsIdentity]::GetCurrent().Name;$action=New-ScheduledTaskAction -Execute $exe -Argument $arguments;$trigger=New-ScheduledTaskTrigger -AtLogOn -User $who;$principal=New-ScheduledTaskPrincipal -UserId $who -LogonType Interactive -RunLevel Limited;$settings=New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero);Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null}\n" +
+		"$different=(!$old) -or (" + replace + " -and (($old.Actions[0].Execute -ne 'conhost.exe') -or ($old.Actions[0].Arguments -ne $arguments)))\n" +
+		"if($old -and " + replace + " -and !(Test-Path -LiteralPath " + backup + ")){Export-ScheduledTask -TaskName $name | Set-Content -LiteralPath " + backup + "}\n" +
+		"if($different){$who=[Security.SecurityElement]::Escape([Security.Principal.WindowsIdentity]::GetCurrent().Name);$xml=" + ps(windowsTaskXML(arguments)) + ";$xml=$xml.Replace('{proxy-user}',$who);Register-ScheduledTask -TaskName $name -Xml $xml -Force | Out-Null}\n" +
+		"if($old -and $old.State -eq 'Disabled'){Enable-ScheduledTask -TaskName $name | Out-Null}\n" +
 		"$running=$old -and $old.State -eq 'Running'\n" +
-		"if($running -and (" + restart + ")){Stop-ScheduledTask -TaskName $name;$running=$false}\nif(!$running){Start-ScheduledTask -TaskName $name}\n"
-	return script
+		"if($running -and (" + restart + ")){" + stopWindowsTask() + ";$running=$false}\nif(!$running){Start-ScheduledTask -TaskName $name}\n"
+}
+
+// Both triggers are necessary: a repeating logon trigger alone does not
+// start its watchdog until the next sign-in (Kitshn K-622).
+func windowsTaskXML(arguments string) string {
+	return `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{proxy-user}</UserId></LogonTrigger>
+<TimeTrigger><StartBoundary>2026-01-01T00:00:00</StartBoundary><Enabled>true</Enabled><Repetition><Interval>PT5M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition></TimeTrigger></Triggers>
+<Principals><Principal id="Author"><UserId>{proxy-user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure><Hidden>true</Hidden><Enabled>true</Enabled></Settings>
+<Actions Context="Author"><Exec><Command>conhost.exe</Command><Arguments>` + xmlText(arguments) + `</Arguments></Exec></Actions></Task>`
+}
+
+func stopWindowsTask() string {
+	// Ending conhost does not end its child. Terminate only the action's exact
+	// executable path, never a process selected merely by its filename.
+	return "$target=$old.Actions[0].Execute;if($target -eq 'conhost.exe'){if($old.Actions[0].Arguments -match '^--headless (?:\"([^\"]+)\"|([^ ]+))'){$target=if($Matches[1]){$Matches[1]}else{$Matches[2]}}else{throw 'Unrecognized gateway task action'}};Stop-ScheduledTask -TaskName $name;Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $target } | ForEach-Object { Invoke-CimMethod -InputObject $_ -MethodName Terminate | Out-Null }"
 }

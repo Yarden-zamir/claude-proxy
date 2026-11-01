@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	recipe "github.com/Yarden-zamir/claude-proxy"
+	"github.com/Yarden-zamir/claude-proxy/internal/coreconfig"
 )
 
 func TestReadsTheExistingCorePortWithoutReadingCredentialsIntoState(t *testing.T) {
@@ -21,7 +22,7 @@ func TestReadsTheExistingCorePortWithoutReadingCredentialsIntoState(t *testing.T
 		{"port: 19000 # custom loopback core\n", 19000},
 		{"port: wrong\n", 0},
 	} {
-		if got := corePort([]byte(example.text)); got != example.port {
+		if got := coreconfig.Port([]byte(example.text)); got != example.port {
 			t.Fatalf("core port: got %d, want %d", got, example.port)
 		}
 	}
@@ -148,6 +149,101 @@ func TestLoadedLaunchdCoreStartsWithoutInterruptingARunningJob(t *testing.T) {
 		}
 		if !running || initiallyRunning && starts != 0 || !initiallyRunning && starts != 1 {
 			t.Fatalf("core adoption: initially running=%v, finally running=%v, starts=%d", initiallyRunning, running, starts)
+		}
+	}
+}
+
+func TestExistingCoreServiceDefinitionIsNeverRewritten(t *testing.T) {
+	for _, supervisor := range []string{"launchd", "systemd-user"} {
+		t.Run(supervisor, func(t *testing.T) {
+			home, dataDir := t.TempDir(), t.TempDir()
+			path := filepath.Join(home, "Library", "LaunchAgents", "synthetic-core.plist")
+			if supervisor == "systemd-user" {
+				path = filepath.Join(home, ".config", "systemd", "user", "synthetic-core.service")
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			const original = "original customized core definition"
+			if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+				t.Fatal(err)
+			}
+			command := func(string, ...string) error { return nil }
+			if err := applyUserService(home, recipe.Platform{Supervisor: supervisor, Service: "synthetic-core"}, "/new/core", []string{"-changed"}, dataDir, true, false, command); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != original {
+				t.Fatal("adoption rewrote an existing core definition")
+			}
+		})
+	}
+}
+
+func TestLinuxInstallationRequiresExistingLingerAuthorization(t *testing.T) {
+	for _, value := range []string{"no\n", "", "unexpected\n"} {
+		if err := requireLinger(func() ([]byte, error) { return []byte(value), nil }); err == nil {
+			t.Fatalf("accepted Linger=%q", value)
+		}
+	}
+	if err := requireLinger(func() ([]byte, error) { return []byte("yes\n"), nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWindowsTaskHasAHeadlessWatchdogAndPreservesTheCore(t *testing.T) {
+	var task struct {
+		Triggers struct {
+			Time struct{ Repetition struct{ Interval string } } `xml:"TimeTrigger"`
+		}
+		Actions struct {
+			Exec struct{ Command, Arguments string }
+		}
+	}
+	if err := xml.Unmarshal([]byte(strings.Replace(windowsTaskXML(`--headless "C:\a directory\gateway.exe" -test`), "UTF-16", "UTF-8", 1)), &task); err != nil {
+		t.Fatal(err)
+	}
+	if task.Actions.Exec.Command != "conhost.exe" || task.Triggers.Time.Repetition.Interval != "PT5M" {
+		t.Fatal("task lacks a headless action or a repeating time watchdog")
+	}
+	core := windowsTaskScript("core", "new.exe", nil, t.TempDir(), true, false)
+	if !strings.Contains(core, "$different=(!$old) -or ($false -and") {
+		t.Fatal("installer would replace the existing core task")
+	}
+}
+
+func TestUninstallRestoresTheFirstGatewayDefinitionAndNeverTouchesCore(t *testing.T) {
+	for _, supervisor := range []string{"launchd", "systemd-user"} {
+		for _, restore := range []bool{false, true} {
+			home, dataDir := t.TempDir(), t.TempDir()
+			path := filepath.Join(home, "Library", "LaunchAgents", "synthetic-gateway.plist")
+			if supervisor == "systemd-user" {
+				path = filepath.Join(home, ".config", "systemd", "user", "synthetic-gateway.service")
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("new gateway"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if restore {
+				if err := os.WriteFile(filepath.Join(dataDir, "before-provider-"+filepath.Base(path)), []byte("original gateway"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			command := func(name string, args ...string) error {
+				if strings.Contains(strings.Join(args, " "), "core") {
+					t.Fatal("uninstall touched the core")
+				}
+				return nil
+			}
+			if err := removeUserService(home, recipe.Platform{Supervisor: supervisor, Service: "synthetic-gateway"}, dataDir, command); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if restore && (err != nil || string(data) != "original gateway") || !restore && !os.IsNotExist(err) {
+				t.Fatalf("gateway rollback restore=%v: %q, %v", restore, data, err)
+			}
 		}
 	}
 }

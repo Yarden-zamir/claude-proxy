@@ -8,13 +8,13 @@ import (
 
 func TestMachineOwnsPlacementAndSharedOnlyOwnsDefaults(t *testing.T) {
 	state, err := Parse(Parts{
-		Shared:  json.RawMessage(`{"probeIntervalSeconds":3}`),
+		Shared:  json.RawMessage(`{"probeIntervalSeconds":60}`),
 		Machine: json.RawMessage(`{"enabled":true,"role":"client","preferredMachine":"publisher-123","listenPort":19000,"proxyPort":19001}`),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state != (State{Enabled: true, Role: "client", ListenPort: 19000, ProxyPort: 19001, PreferredMachine: "publisher-123", ProbeIntervalSeconds: 3}) {
+	if state != (State{Enabled: true, Role: "client", ListenPort: 19000, ProxyPort: 19001, PreferredMachine: "publisher-123", ProbeIntervalSeconds: 60}) {
 		t.Fatalf("unexpected placement: %+v", state)
 	}
 	if err := state.ValidateFor("publisher-123"); err == nil {
@@ -61,7 +61,7 @@ func TestRejectsUnsafeOrMisplacedStateWithoutEchoingValues(t *testing.T) {
 			t.Fatal("invalid state was echoed in the error")
 		}
 	}
-	for _, raw := range []string{`{"probeIntervalSeconds":0}`, `{"probeIntervalSeconds":301}`, `{"apiKey":"private-state-value"}`} {
+	for _, raw := range []string{`{"probeIntervalSeconds":0}`, `{"probeIntervalSeconds":59}`, `{"probeIntervalSeconds":301}`, `{"apiKey":"private-state-value"}`} {
 		if _, err := Parse(Parts{Shared: json.RawMessage(raw)}); err == nil {
 			t.Fatalf("accepted invalid shared defaults: %s", raw)
 		}

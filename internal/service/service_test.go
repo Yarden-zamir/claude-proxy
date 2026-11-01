@@ -100,6 +100,11 @@ func TestPlacementSurvivesReconnectAndInvalidStateCannotReplaceIt(t *testing.T) 
 	if err := restarted.apply(context.Background(), placement.Parts{}, "client-456", ""); err != nil {
 		t.Fatal(err)
 	}
+	settingsData, err := os.ReadFile(restarted.clientPath)
+	var clientSettings struct{ Env map[string]string }
+	if err != nil || json.Unmarshal(settingsData, &clientSettings) != nil || clientSettings.Env["ANTHROPIC_BASE_URL"] != core.URL {
+		t.Fatal("disabled placement did not restore the independently supervised local core")
+	}
 	if res, err := client.Get("http://" + address + "/"); err == nil {
 		_ = res.Body.Close()
 		t.Fatal("disabled assignment left a listener running")

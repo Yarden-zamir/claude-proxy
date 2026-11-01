@@ -75,6 +75,10 @@ func configureClient(path, dataDir, baseURL string) error {
 	}
 	environment["ANTHROPIC_BASE_URL"] = baseURL
 	settings["env"], settings["apiKeyHelper"] = environment, helper
+	return writeClientSettings(path, settings)
+}
+
+func writeClientSettings(path string, settings map[string]any) error {
 	data, err := json.MarshalIndent(settings, "", "  ")
 	if err != nil {
 		return err
@@ -96,4 +100,62 @@ func configureClient(path, dataDir, baseURL string) error {
 		return closeErr
 	}
 	return os.Rename(temporary.Name(), path)
+}
+
+// RestoreClient restores the two proxy-owned settings from the first backup.
+// Preferences changed since installation, including other env keys, survive.
+func RestoreClient(path, dataDir string) error {
+	before, err := os.ReadFile(filepath.Join(dataDir, "claude-settings.before-provider.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var original map[string]any
+	if json.Unmarshal(before, &original) != nil {
+		return errors.New("the original Claude settings backup is invalid")
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return err
+		}
+	}
+	current, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var settings map[string]any
+	if json.Unmarshal(current, &settings) != nil || settings == nil {
+		return errors.New("existing Claude settings are not a JSON object")
+	}
+	if helper, exists := original["apiKeyHelper"]; exists {
+		settings["apiKeyHelper"] = helper
+	} else {
+		delete(settings, "apiKeyHelper")
+	}
+	environment := make(map[string]any)
+	if value, exists := settings["env"]; exists {
+		var valid bool
+		environment, valid = value.(map[string]any)
+		if !valid {
+			return errors.New("existing Claude environment settings are not an object")
+		}
+	}
+	originalEnv, _ := original["env"].(map[string]any)
+	if baseURL, exists := originalEnv["ANTHROPIC_BASE_URL"]; exists {
+		environment["ANTHROPIC_BASE_URL"] = baseURL
+	} else {
+		delete(environment, "ANTHROPIC_BASE_URL")
+	}
+	if len(environment) == 0 {
+		delete(settings, "env")
+	} else {
+		settings["env"] = environment
+	}
+	return writeClientSettings(path, settings)
 }

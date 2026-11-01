@@ -89,6 +89,9 @@ func makeProxy(target *url.URL, transport http.RoundTripper, failed func()) *htt
 		Transport:     transport,
 		FlushInterval: -1,
 		ModifyResponse: func(response *http.Response) error {
+			if failed != nil && (response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusBadGateway || response.StatusCode == http.StatusServiceUnavailable) {
+				failed()
+			}
 			cookies := response.Header.Values("Set-Cookie")
 			response.Header.Del("Set-Cookie")
 			for _, cookie := range cookies {
@@ -116,25 +119,12 @@ func makeProxy(target *url.URL, transport http.RoundTripper, failed func()) *htt
 func stripUntrusted(headers http.Header) {
 	for name := range headers {
 		lower := strings.ToLower(name)
-		if strings.HasPrefix(lower, "cf-access-") || strings.HasPrefix(lower, "x-forwarded-") ||
+		if strings.HasPrefix(lower, "cf-") || strings.HasPrefix(lower, "x-forwarded-") ||
 			lower == "forwarded" || lower == "x-real-ip" || lower == "cf-connecting-ip" {
 			delete(headers, name)
 		}
 	}
-	var cookies []string
-	for _, value := range headers.Values("Cookie") {
-		for _, item := range strings.Split(value, ";") {
-			item = strings.TrimSpace(item)
-			name, _, _ := strings.Cut(item, "=")
-			if item != "" && !strings.EqualFold(strings.TrimSpace(name), "CF_Authorization") {
-				cookies = append(cookies, item)
-			}
-		}
-	}
 	headers.Del("Cookie")
-	if len(cookies) > 0 {
-		headers.Set("Cookie", strings.Join(cookies, "; "))
-	}
 }
 
 func allowed(r *http.Request) bool {
@@ -247,6 +237,7 @@ func (g *Gateway) Probe(ctx context.Context) {
 		finish(false)
 		return
 	}
+	req.Header.Set("Kitshn-Audit-Name", "proxy-probe")
 	res, err := g.primaryClient.Do(req)
 	if err != nil {
 		finish(false)

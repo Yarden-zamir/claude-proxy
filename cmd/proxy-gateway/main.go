@@ -26,6 +26,7 @@ func main() {
 	dataDir := flag.String("data-dir", filepath.Join(home, ".local", "share", "t3-claude-proxy"), "local proxy data directory")
 	kitshnCLI := flag.String("kitshn", "", "absolute path to the Kitshn CLI")
 	installService := flag.Bool("install", false, "install or update this gateway's user service")
+	uninstallService := flag.Bool("uninstall", false, "remove the gateway service and restore its original client settings; keep the core")
 	role := flag.String("role", "local", "initial machine role: local, client, or publish")
 	preferred := flag.String("preferred-machine", "", "initial preferred Kitshn machine ID for a client")
 	proxyPort := flag.Int("proxy-port", 0, "existing local CLIProxyAPI port; detected from its config by default")
@@ -33,6 +34,16 @@ func main() {
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *uninstallService {
+		if *installService {
+			log.Fatal("choose either -install or -uninstall")
+		}
+		if err := install.Remove(*dataDir); err != nil {
+			log.Fatal(err)
+		}
+		log.Print("proxy gateway removed; local core kept running")
+		return
+	}
 	if *configPath == "" || *installService {
 		if *kitshnCLI == "" {
 			*kitshnCLI, err = exec.LookPath("kitshn")

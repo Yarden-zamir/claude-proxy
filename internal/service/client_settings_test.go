@@ -58,3 +58,49 @@ func TestClientConfigurationPreservesAnExistingSettingsSymlink(t *testing.T) {
 		t.Fatal("configuration did not update the symlink target safely")
 	}
 }
+
+func TestRestoreClientChangesOnlyTheTwoOwnedKeys(t *testing.T) {
+	for _, hadSettings := range []bool{false, true} {
+		dataDir := t.TempDir()
+		path := filepath.Join(t.TempDir(), "settings.json")
+		if hadSettings {
+			if err := os.WriteFile(path, []byte(`{"apiKeyHelper":"original helper","env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:19000","EXISTING":"old"},"theme":"old"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := configureClient(path, dataDir, "http://127.0.0.1:8317"); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := os.ReadFile(path)
+		var settings map[string]any
+		if err := json.Unmarshal(data, &settings); err != nil {
+			t.Fatal(err)
+		}
+		settings["theme"] = "changed later"
+		settings["env"].(map[string]any)["EXISTING"] = "changed later"
+		if err := writeClientSettings(path, settings); err != nil {
+			t.Fatal(err)
+		}
+		if err := RestoreClient(path, dataDir); err != nil {
+			t.Fatal(err)
+		}
+		data, _ = os.ReadFile(path)
+		settings = nil
+		if err := json.Unmarshal(data, &settings); err != nil {
+			t.Fatal(err)
+		}
+		env := settings["env"].(map[string]any)
+		if settings["theme"] != "changed later" || env["EXISTING"] != "changed later" {
+			t.Fatal("rollback overwrote later unrelated preferences")
+		}
+		if hadSettings {
+			if settings["apiKeyHelper"] != "original helper" || env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:19000" {
+				t.Fatal("rollback lost original proxy-owned settings")
+			}
+		} else if _, exists := settings["apiKeyHelper"]; exists {
+			t.Fatal("rollback kept the provider helper")
+		} else if _, exists := env["ANTHROPIC_BASE_URL"]; exists {
+			t.Fatal("rollback kept the provider URL")
+		}
+	}
+}

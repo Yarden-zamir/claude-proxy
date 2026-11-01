@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Yarden-zamir/claude-proxy/internal/placement"
 )
@@ -27,6 +28,7 @@ var ErrDisconnected = errors.New("Kitshn provider is disconnected")
 type Registration struct {
 	Type            string   `json:"type"`
 	Protocol        int      `json:"protocol"`
+	GraceMS         int64    `json:"graceMs"`
 	IdentityHeaders []string `json:"identityHeaders"`
 	LinkSocket      *string  `json:"linkSocket"`
 	Machine         struct {
@@ -72,6 +74,7 @@ type Client struct {
 	sequence  atomic.Uint64
 	mu        sync.Mutex
 	pending   map[string]chan json.RawMessage
+	lastRead  time.Time
 }
 
 func Start(ctx context.Context, executable string) (*Client, error) {
@@ -110,7 +113,7 @@ func newClient(input io.WriteCloser, output io.ReadCloser, stop func()) *Client 
 	client := &Client{
 		input: input, output: output, stop: stop, done: make(chan struct{}),
 		events: make(chan Event, 32), writes: make(chan writeRequest, 64),
-		pending: make(map[string]chan json.RawMessage),
+		pending: make(map[string]chan json.RawMessage), lastRead: time.Now(),
 	}
 	go client.read()
 	go client.write()
@@ -193,6 +196,9 @@ func (c *Client) read() {
 	// Matches Kitshn's protocol-2 line limit; unknown fields/events are additive.
 	scanner.Buffer(make([]byte, 4096), 17*1024*1024+1)
 	for scanner.Scan() {
+		c.mu.Lock()
+		c.lastRead = time.Now()
+		c.mu.Unlock()
 		var message struct {
 			ID   string `json:"id"`
 			Type string `json:"type"`
@@ -250,10 +256,33 @@ func (c *Client) Register(ctx context.Context, instance string) (Registration, e
 		return Registration{}, err
 	}
 	var answer Registration
-	if json.Unmarshal(raw, &answer) != nil || answer.Protocol != 2 || answer.Machine.ID == "" || len(answer.Problems) != 0 {
+	if json.Unmarshal(raw, &answer) != nil || answer.Protocol != 2 || answer.Machine.ID == "" || answer.GraceMS <= 0 || len(answer.Problems) != 0 {
 		return Registration{}, errors.New("Kitshn did not accept the proxy provider")
 	}
+	go c.watchdog(time.Duration(answer.GraceMS) * time.Millisecond)
 	return answer, nil
+}
+
+// K-704: a silent, still-open pipe is a disconnect too. Revocations and
+// pending authorization must not wait forever behind a stalled daemon.
+func (c *Client) watchdog(grace time.Duration) {
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-timer.C:
+			c.mu.Lock()
+			remaining := time.Until(c.lastRead.Add(grace))
+			c.mu.Unlock()
+			if remaining <= 0 {
+				c.Close()
+				return
+			}
+			timer.Reset(remaining)
+		}
+	}
 }
 
 func (c *Client) Check(ctx context.Context, headers map[string]string) (CheckResult, error) {
@@ -276,11 +305,22 @@ func (c *Client) Check(ctx context.Context, headers map[string]string) (CheckRes
 	return answer.Results[0], nil
 }
 
-func (c *Client) SetMachine(ctx context.Context, value json.RawMessage) error {
-	_, err := c.Call(ctx, "desired-set", map[string]any{
+// InitMachine uses a distinct message type so an older daemon or Worker can
+// never mistake conditional initialization for an unconditional state change.
+func (c *Client) InitMachine(ctx context.Context, value json.RawMessage) (bool, error) {
+	raw, err := c.Call(ctx, "desired-init", map[string]any{
 		"provider": Provider, "kind": placement.Kind, "part": "machine", "value": value,
 	})
-	return err
+	if err != nil {
+		return false, err
+	}
+	var answer struct {
+		Initialized *bool `json:"initialized"`
+	}
+	if json.Unmarshal(raw, &answer) != nil || answer.Initialized == nil {
+		return false, errors.New("Kitshn did not confirm conditional initialization")
+	}
+	return *answer.Initialized, nil
 }
 
 func (c *Client) Publish(ctx context.Context, port int) error {
