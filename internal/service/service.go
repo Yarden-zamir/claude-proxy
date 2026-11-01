@@ -172,7 +172,7 @@ func (s *Service) connected(ctx context.Context) error {
 			if err != nil {
 				// Older daemons refuse the new message type. Keep local fallback and
 				// retry on reconnect, without overwriting state or losing this session.
-				log.Print("Kitshn could not conditionally initialize proxy placement")
+				log.Printf("Kitshn could not conditionally initialize proxy placement: %q", err.Error())
 			} else if err := os.Remove(seed); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
