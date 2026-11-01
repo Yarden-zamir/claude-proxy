@@ -256,6 +256,8 @@ func TestRouterStreamsSelectsFallbackAndNeverReplaysAnInterruptedRequest(t *test
 	primaryUp.Store(true)
 	var primaryPosts, localPosts atomic.Int32
 	release := make(chan struct{})
+	streamWritten := make(chan struct{})
+	streamRead := make(chan struct{})
 	seen := make(chan string, 2)
 	socket := unixServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Api-Key") != "" || r.Header.Get("Authorization") != "" {
@@ -283,8 +285,22 @@ func TestRouterStreamsSelectsFallbackAndNeverReplaysAnInterruptedRequest(t *test
 		}
 		_, _ = io.WriteString(w, "one")
 		w.(http.Flusher).Flush()
-		<-release
-		_, _ = io.WriteString(w, "two")
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		if _, err := io.WriteString(w, "two"); err != nil {
+			t.Error(err)
+			return
+		}
+		w.(http.Flusher).Flush()
+		close(streamWritten)
+		// Keep the link open until the client receives the second chunk.
+		select {
+		case <-streamRead:
+		case <-r.Context().Done():
+		}
 	}))
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		localPosts.Add(1)
@@ -308,10 +324,21 @@ func TestRouterStreamsSelectsFallbackAndNeverReplaysAnInterruptedRequest(t *test
 		t.Fatalf("primary path and body: %q", got)
 	}
 	close(release)
-	last, _ := io.ReadAll(res.Body)
+	select {
+	case <-streamWritten:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream did not write the second stream chunk")
+	}
+	last := make([]byte, 3)
+	_, readErr := io.ReadFull(res.Body, last)
+	close(streamRead)
+	if readErr != nil || string(last) != "two" {
+		t.Fatalf("remaining stream: %q, %v", last, readErr)
+	}
+	remaining, err := io.ReadAll(res.Body)
 	_ = res.Body.Close()
-	if string(last) != "two" {
-		t.Fatalf("remaining stream: %q", last)
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("stream did not finish cleanly: %q, %v", remaining, err)
 	}
 	res = request(t, client, router.URL, "/v1/messages", "wrong")
 	_ = res.Body.Close()
