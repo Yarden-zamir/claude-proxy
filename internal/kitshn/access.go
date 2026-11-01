@@ -9,7 +9,10 @@ import (
 	"time"
 )
 
-var ErrAccessDenied = errors.New("Kitshn did not grant proxy access")
+var (
+	ErrAccessDenied = errors.New("Kitshn did not grant proxy access")
+	errStaleCheck   = errors.New("Kitshn grants changed during the check")
+)
 
 // Access delegates identity verification to the daemon. An identity header
 // authorizes the publishing resource only after a fresh check grants its level.
@@ -115,7 +118,32 @@ func (a *Access) Authorize(ctx context.Context, raw http.Header) (Grant, error) 
 	if len(headers) == 0 {
 		return Grant{}, ErrAccessDenied
 	}
-	return a.check(ctx, snapshot, headers)
+	return a.checkCurrent(ctx, snapshot, headers)
+}
+
+// Unrelated grant changes may invalidate a reply without revoking this caller.
+// Retry briefly within one epoch; reconnects never authorize an earlier session.
+func (a *Access) checkCurrent(ctx context.Context, snapshot accessSnapshot, headers map[string]string) (Grant, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	epoch := snapshot.epoch
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return Grant{}, err
+		}
+		if snapshot.epoch != epoch {
+			return Grant{}, ErrAccessDenied
+		}
+		grant, err := a.check(ctx, snapshot, headers)
+		if contextErr := ctx.Err(); contextErr != nil {
+			return Grant{}, contextErr
+		}
+		if !errors.Is(err, errStaleCheck) {
+			return grant, err
+		}
+		snapshot = a.snapshot()
+	}
+	return Grant{}, ErrAccessDenied
 }
 
 func (a *Access) check(ctx context.Context, snapshot accessSnapshot, headers map[string]string) (Grant, error) {
@@ -129,8 +157,11 @@ func (a *Access) check(ctx context.Context, snapshot accessSnapshot, headers map
 		return Grant{}, err
 	}
 	current := a.snapshot()
-	if current.version != snapshot.version || current.epoch != snapshot.epoch {
+	if current.epoch != snapshot.epoch {
 		return Grant{}, ErrAccessDenied
+	}
+	if current.version != snapshot.version {
+		return Grant{}, errStaleCheck
 	}
 	if result.Anonymous || len(result.Refused) != 0 || result.Levels[Resource] != "use" ||
 		(result.Subject.Type != "machine" && result.Subject.Type != "person" && result.Subject.Type != "device") {
@@ -153,7 +184,11 @@ func (a *Access) Watch(ctx context.Context, grant Grant, lost context.CancelFunc
 			return
 		}
 		if snapshot.version != grant.version {
-			latest, err := a.check(ctx, snapshot, grant.headers)
+			// A refresh cannot keep an expired grant alive while it waits or
+			// retries. A successful refresh before expiry establishes a new one.
+			checkContext, cancel := context.WithDeadline(ctx, grant.Until)
+			latest, err := a.checkCurrent(checkContext, snapshot, grant.headers)
+			cancel()
 			if err != nil {
 				lost()
 				return

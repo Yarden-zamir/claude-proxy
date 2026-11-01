@@ -147,6 +147,12 @@ func applyUserService(home string, platform recipe.Platform, executable string, 
 			if err := command("launchctl", "bootstrap", domain, path); err != nil {
 				return err
 			}
+		} else {
+			// Without -k, launchd starts a stopped job without terminating an
+			// already-running one. Let launchd make that decision atomically.
+			if err := command("launchctl", "kickstart", domain+"/"+platform.Service); err != nil {
+				return err
+			}
 		}
 	case "systemd-user":
 		path := filepath.Join(home, ".config", "systemd", "user", platform.Service+".service")

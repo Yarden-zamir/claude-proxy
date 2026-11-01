@@ -125,3 +125,117 @@ func TestRevocationBeforeWatchCannotBeMissedAndReconnectDoesNotResume(t *testing
 	go a.Watch(context.Background(), grant, func() { close(lost) })
 	<-lost // Even a fast reconnect must cancel the old response without a new check.
 }
+
+func nextIdentityCheck(t *testing.T, checks <-chan checkedIdentity) checkedIdentity {
+	t.Helper()
+	select {
+	case check := <-checks:
+		return check
+	case <-time.After(2 * time.Second):
+		t.Fatal("authorization did not reach its next identity check")
+		return checkedIdentity{}
+	}
+}
+
+func TestAuthorizationRetriesVersionChangesButKeepsRefusalsAndEpochsClosed(t *testing.T) {
+	for _, scenario := range []string{"allowed", "refused", "reconnected"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, client, checks := accessDaemon(t)
+			finished := make(chan error, 1)
+			go func() {
+				_, err := a.Authorize(context.Background(), http.Header{"Cf-Access-Jwt-Assertion": {"synthetic-token"}})
+				finished <- err
+			}()
+			first := nextIdentityCheck(t, checks)
+			a.Changed(client)
+			first.Answer <- allowedIdentity()
+			fresh := nextIdentityCheck(t, checks)
+			result := allowedIdentity()
+			if scenario == "refused" {
+				result = map[string]any{"refused": map[string]string{"code": "no-access"}}
+			}
+			if scenario == "reconnected" {
+				a.Disconnect(client)
+				if err := a.Connect(client, []string{"cf-access-jwt-assertion"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fresh.Answer <- result
+			select {
+			case err := <-finished:
+				if scenario == "allowed" && err != nil || scenario != "allowed" && !errors.Is(err, ErrAccessDenied) {
+					t.Fatalf("authorization result after %s: %v", scenario, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("authorization did not finish")
+			}
+		})
+	}
+}
+
+func TestAuthorizationRetriesAreBoundedDuringGrantChurn(t *testing.T) {
+	a, client, checks := accessDaemon(t)
+	finished := make(chan error, 1)
+	go func() {
+		_, err := a.Authorize(context.Background(), http.Header{"Cf-Access-Jwt-Assertion": {"synthetic-token"}})
+		finished <- err
+	}()
+	for attempt := 0; attempt < 3; attempt++ {
+		check := nextIdentityCheck(t, checks)
+		a.Changed(client)
+		check.Answer <- allowedIdentity()
+	}
+	select {
+	case err := <-finished:
+		if !errors.Is(err, ErrAccessDenied) {
+			t.Fatalf("continuous stale checks did not fail closed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("authorization retries were unbounded")
+	}
+}
+
+func TestWatchRetriesUnrelatedChangesThenCancelsARefusedRefresh(t *testing.T) {
+	a, client, checks := accessDaemon(t)
+	grant, err := authorize(t, a, checks, allowedIdentity())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a.Changed(client)
+	lost := make(chan struct{})
+	go a.Watch(ctx, grant, func() { close(lost) })
+	first := nextIdentityCheck(t, checks)
+	a.Changed(client)
+	first.Answer <- allowedIdentity()
+	fresh := nextIdentityCheck(t, checks)
+	fresh.Answer <- allowedIdentity()
+	// Another change must still be watched after the successful retry.
+	a.Changed(client)
+	refused := nextIdentityCheck(t, checks)
+	refused.Answer <- map[string]any{"refused": map[string]string{"code": "no-access"}}
+	select {
+	case <-lost:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the refreshed refusal did not end the stream")
+	}
+}
+
+func TestWatchCannotExtendAnExpiredGrantWhileARefreshWaits(t *testing.T) {
+	a, client, checks := accessDaemon(t)
+	grant, err := authorize(t, a, checks, allowedIdentity())
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant.Until = time.Now().Add(500 * time.Millisecond)
+	a.Changed(client)
+	lost := make(chan struct{})
+	go a.Watch(context.Background(), grant, func() { close(lost) })
+	_ = nextIdentityCheck(t, checks) // The daemon never answers this refresh.
+	select {
+	case <-lost:
+	case <-time.After(2 * time.Second):
+		t.Fatal("an unanswered refresh kept an expired grant alive")
+	}
+}

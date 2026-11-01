@@ -122,3 +122,32 @@ func TestAdoptionBacksUpTheOldUnitOnceAndIsIdempotent(t *testing.T) {
 		t.Fatal("a reinstall overwrote the original service backup")
 	}
 }
+
+func TestLoadedLaunchdCoreStartsWithoutInterruptingARunningJob(t *testing.T) {
+	for _, initiallyRunning := range []bool{false, true} {
+		running, starts := initiallyRunning, 0
+		command := func(name string, args ...string) error {
+			if name != "launchctl" || len(args) != 2 {
+				t.Fatalf("unexpected supervisor command: %s %q", name, args)
+			}
+			switch args[0] {
+			case "print": // Loaded jobs can be either running or stopped.
+			case "kickstart": // No -k: an existing process must survive.
+				if !running {
+					running = true
+					starts++
+				}
+			default:
+				t.Fatalf("a loaded core must not be unloaded or replaced: %q", args)
+			}
+			return nil
+		}
+		platform := recipe.Platform{Supervisor: "launchd", Service: "synthetic-core"}
+		if err := applyUserService(t.TempDir(), platform, "/synthetic/core", nil, t.TempDir(), true, false, command); err != nil {
+			t.Fatal(err)
+		}
+		if !running || initiallyRunning && starts != 0 || !initiallyRunning && starts != 1 {
+			t.Fatalf("core adoption: initially running=%v, finally running=%v, starts=%d", initiallyRunning, running, starts)
+		}
+	}
+}
