@@ -1,0 +1,132 @@
+package kitshn
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"testing"
+)
+
+func pipeClient(t *testing.T) (*Client, net.Conn) {
+	t.Helper()
+	local, daemon := net.Pipe()
+	c := newClient(local, local, nil)
+	t.Cleanup(func() { c.Close(); _ = daemon.Close() })
+	return c, daemon
+}
+
+func TestRepliesStayWithTheirCallsAndHeartbeatsDoNotBlockChecks(t *testing.T) {
+	c, daemon := pipeClient(t)
+	decoder, encoder := json.NewDecoder(daemon), json.NewEncoder(daemon)
+	type result struct {
+		Raw json.RawMessage
+		Err error
+	}
+	call := func(ctx context.Context, key string) <-chan result {
+		out := make(chan result, 1)
+		go func() {
+			raw, err := c.Call(ctx, "check", map[string]any{"requests": []any{map[string]any{"key": key, "headers": map[string]string{}}}})
+			out <- result{raw, err}
+		}()
+		return out
+	}
+	read := func() string {
+		t.Helper()
+		var request struct{ ID string }
+		if err := decoder.Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		return request.ID
+	}
+	send := func(value any) {
+		t.Helper()
+		if err := encoder.Encode(value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := call(context.Background(), "first")
+	firstID := read()
+	second := call(context.Background(), "second")
+	secondID := read()
+	send(map[string]any{"type": "ping"})
+	send(map[string]any{"type": "future-protocol-2-event", "extra": true})
+	send(map[string]any{"type": "grants-changed", "at": 1})
+	var pong struct{ Type string }
+	if err := decoder.Decode(&pong); err != nil || pong.Type != "pong" {
+		t.Fatalf("no heartbeat while calls were pending: %+v, %v", pong, err)
+	}
+	if event := <-c.Events(); event.Type != "grants-changed" {
+		t.Fatalf("lost revocation or forwarded an unknown event: %+v", event)
+	}
+	send(map[string]any{"id": secondID, "type": "check", "marker": "second"})
+	send(map[string]any{"id": firstID, "type": "check", "marker": "first"})
+	for key, got := range map[string]result{"first": <-first, "second": <-second} {
+		var answer struct{ Marker string }
+		if got.Err != nil || json.Unmarshal(got.Raw, &answer) != nil || answer.Marker != key {
+			t.Fatalf("reply crossed callers: key %s, result %s, error %v", key, got.Raw, got.Err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancelled := call(ctx, "cancelled")
+	lateID := read()
+	cancel()
+	if got := <-cancelled; !errors.Is(got.Err, context.Canceled) {
+		t.Fatalf("cancelled call did not end: %v", got.Err)
+	}
+	send(map[string]any{"id": lateID, "type": "check"})
+	last := call(context.Background(), "last")
+	lastID := read()
+	send(map[string]any{"id": lastID, "type": "check", "marker": "last"})
+	if got := <-last; got.Err != nil {
+		t.Fatalf("caller cancellation disconnected other sessions: %v", got.Err)
+	}
+}
+
+func TestDisconnectEndsPendingCallsAndARevocationQueueCannotOverflowSilently(t *testing.T) {
+	t.Run("pending check", func(t *testing.T) {
+		c, daemon := pipeClient(t)
+		finished := make(chan error, 1)
+		go func() { _, err := c.Call(context.Background(), "check", nil); finished <- err }()
+		var request any
+		if err := json.NewDecoder(daemon).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		_ = daemon.Close()
+		if err := <-finished; !errors.Is(err, ErrDisconnected) {
+			t.Fatalf("pending call survived disconnect: %v", err)
+		}
+	})
+	t.Run("revocation backlog", func(t *testing.T) {
+		c, daemon := pipeClient(t)
+		encoder := json.NewEncoder(daemon)
+		for i := 0; i < 33; i++ {
+			if err := encoder.Encode(map[string]any{"type": "grants-changed", "at": i}); err != nil {
+				break
+			}
+		}
+		<-c.Done()
+	})
+}
+
+func TestIdentityReplyMustMatchTheRequestedKey(t *testing.T) {
+	c, daemon := pipeClient(t)
+	finished := make(chan error, 1)
+	go func() {
+		_, err := c.Check(context.Background(), map[string]string{"cf-access-jwt-assertion": "synthetic-token"})
+		finished <- err
+	}()
+	var request struct{ ID string }
+	if err := json.NewDecoder(daemon).Decode(&request); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewEncoder(daemon).Encode(map[string]any{
+		"id": request.ID, "type": "check",
+		"results": []any{map[string]any{"key": "someone-else", "levels": map[string]string{"proxy": "use"}, "until": 9999999999999}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-finished; err == nil {
+		t.Fatal("accepted another identity's access result")
+	}
+}
