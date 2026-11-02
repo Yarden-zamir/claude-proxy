@@ -52,7 +52,7 @@ func Parse(parts Parts) (State, error) {
 	if err := decodePart(parts.Machine, &machine); err != nil {
 		return State{}, errors.New("invalid machine proxy settings")
 	}
-	state := State{Role: "local", ListenPort: 8317, ProxyPort: 8318, ProbeIntervalSeconds: 60}
+	state := State{Role: "local", ListenPort: 8317, ProxyPort: 8318, ProbeIntervalSeconds: 300}
 	if machine.Enabled != nil {
 		state.Enabled = *machine.Enabled
 	}
@@ -126,7 +126,7 @@ var Schema = json.RawMessage(`{
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "probeIntervalSeconds": {"type": "integer", "minimum": 60, "maximum": 300, "default": 60}
+        "probeIntervalSeconds": {"type": "integer", "minimum": 60, "maximum": 300, "default": 300}
       }
     },
     {

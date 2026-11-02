@@ -20,7 +20,7 @@ Kitshn's existing protocol-2 desired state, kind `claude-proxy.settings`, holds 
 
 | Part | Accepted fields |
 | --- | --- |
-| Shared | `probeIntervalSeconds` (60–300; default 60) |
+| Shared | `probeIntervalSeconds` (60–300; default 300) |
 | Machine | `enabled`, `role`, `listenPort`, `proxyPort`, `preferredMachine` |
 
 Machine state is disabled by default. Roles are `local`, `publish` and `client`. Only a client selects a preferred
