@@ -60,7 +60,8 @@ falls back locally. A disconnected publisher refuses access.
 
 The Kitshn Worker and Cloudflare carry prompt traffic and belong to its trust boundary. Claude OAuth credentials and
 proxy application keys do not travel through the link. The gateway does not log bodies, keys, identity headers or
-query strings. Protect local data with owner-only permissions; Windows installations need an owner-only ACL.
+query strings. It logs one timing line per request: role, path, status, request bytes, and when the body ended, the
+first response byte came and the request ended. Protect local data with owner-only permissions; Windows installations need an owner-only ACL.
 
 ## Build and install
 

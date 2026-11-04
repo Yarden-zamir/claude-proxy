@@ -318,7 +318,7 @@ func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, l
 	if s.probeStop != nil {
 		s.probeStop()
 	}
-	s.handler.Store(&handlerBox{handler})
+	s.handler.Store(&handlerBox{gateway.Timed(handler, state.Role)})
 	if router != nil {
 		probeContext, cancel := context.WithCancel(ctx)
 		s.probeStop = cancel
