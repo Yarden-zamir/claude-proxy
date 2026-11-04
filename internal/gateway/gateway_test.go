@@ -531,7 +531,8 @@ func TestProbeRefusesWrongSocketPeerBeforeSendingRequest(t *testing.T) {
 }
 
 func TestPrimaryLinkFailuresSelectFallbackForTheNextRequestWithoutReplay(t *testing.T) {
-	for _, status := range []int{http.StatusForbidden, http.StatusBadGateway, http.StatusServiceUnavailable} {
+	// 520-527 and 530 are Cloudflare origin errors: the link to the publisher failed, not Anthropic.
+	for _, status := range []int{http.StatusForbidden, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 520, 522, 524, 530} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			var primaryPosts, localPosts atomic.Int32
 			socket := unixServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -543,6 +544,8 @@ func TestPrimaryLinkFailuresSelectFallbackForTheNextRequestWithoutReplay(t *test
 					return
 				}
 				primaryPosts.Add(1)
+				// Read the body first: a reply that closes during the upload can surface as a 502 write error.
+				_, _ = io.Copy(io.Discard, r.Body)
 				w.WriteHeader(status)
 				_, _ = io.WriteString(w, "original primary error")
 			}))

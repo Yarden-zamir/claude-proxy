@@ -89,7 +89,7 @@ func makeProxy(target *url.URL, transport http.RoundTripper, failed func()) *htt
 		Transport:     transport,
 		FlushInterval: -1,
 		ModifyResponse: func(response *http.Response) error {
-			if failed != nil && (response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusBadGateway || response.StatusCode == http.StatusServiceUnavailable) {
+			if failed != nil && linkFailed(response.StatusCode) {
 				failed()
 			}
 			cookies := response.Header.Values("Set-Cookie")
@@ -114,6 +114,16 @@ func makeProxy(target *url.URL, transport http.RoundTripper, failed func()) *htt
 			http.Error(w, "Proxy unavailable", http.StatusBadGateway)
 		},
 	}
+}
+
+// linkFailed reports a status from the link path, such as a Cloudflare 524 origin timeout, not from Anthropic.
+// Anthropic errors such as 500 or 529 would also fail on the local pool, so they keep the primary.
+func linkFailed(status int) bool {
+	switch status {
+	case http.StatusForbidden, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 530:
+		return true
+	}
+	return status >= 520 && status <= 527
 }
 
 func stripUntrusted(headers http.Header) {

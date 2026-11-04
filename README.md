@@ -54,8 +54,8 @@ Grant expiry, revocation, daemon disconnect and a silent daemon past its adverti
 publishing streams. Requests that may already have
 reached a publisher are never automatically replayed locally. A sudden outage can fail a request before the next
 probe, and an interrupted stream must be retried by its caller. A failed socket open before any request is sent can
-fall back immediately. Link responses of 403, 502 or 503 select local fallback for the next request while preserving
-the original response. Probes use a 60–300 second interval and the `proxy-probe` audit name. A disconnected client also
+fall back immediately. Link responses of 403, 502, 503, 504 or a Cloudflare origin error (520–527, 530) select local
+fallback for the next request while preserving the original response. Probes use a 60–300 second interval and the `proxy-probe` audit name. A disconnected client also
 falls back locally. A disconnected publisher refuses access.
 
 The Kitshn Worker and Cloudflare carry prompt traffic and belong to its trust boundary. Claude OAuth credentials and
