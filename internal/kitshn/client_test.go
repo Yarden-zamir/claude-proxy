@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -219,6 +220,74 @@ func TestConditionalInitializationPreservesOnlyTheDaemonRefusalReason(t *testing
 			}
 			if err := <-finished; err == nil || err.Error() != test.want {
 				t.Fatalf("wanted %q, got %v", test.want, err)
+			}
+		})
+	}
+}
+
+// K-724, K-725: register names this provider's version, and the running
+// daemon's answer decides with the rules of matchProtocol.
+func TestRegisterNamesItsProtocolAndTheRunningDaemonDecides(t *testing.T) {
+	const accepted, warned, refused, broken = "accepted", "warned", "refused", "broken"
+	for _, test := range []struct {
+		name   string
+		answer map[string]any
+		want   string
+	}{
+		{"daemon before K-724 reads as 2.0.0", map[string]any{}, warned},
+		{"same minor", map[string]any{"protocolVersion": Protocol}, accepted},
+		{"other patch", map[string]any{"protocolVersion": "2.3.9"}, accepted},
+		{"newer minor", map[string]any{"protocolVersion": "2.4.0"}, warned},
+		{"newer major", map[string]any{"protocolVersion": "3.0.0"}, refused},
+		{"older major", map[string]any{"protocolVersion": "1.9.0"}, refused},
+		{"no version", map[string]any{"protocolVersion": "2.3"}, refused},
+		{"leading zero", map[string]any{"protocolVersion": "02.3.0"}, refused},
+		{"not a string", map[string]any{"protocolVersion": 2}, broken},
+		{"daemon refusal", map[string]any{"type": "error", "error": "this daemon speaks kitshn protocol 3.0.0 (K-724)."}, refused},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c, daemon := pipeClient(t)
+			type result struct {
+				registration Registration
+				err          error
+			}
+			finished := make(chan result, 1)
+			go func() {
+				registration, err := c.Register(context.Background(), "synthetic-instance")
+				finished <- result{registration, err}
+			}()
+			var request struct {
+				ID              string
+				Protocol        int
+				ProtocolVersion string
+			}
+			if err := json.NewDecoder(daemon).Decode(&request); err != nil {
+				t.Fatal(err)
+			}
+			if request.Protocol != 2 || request.ProtocolVersion != Protocol {
+				t.Fatalf("register named protocol %d and protocolVersion %q", request.Protocol, request.ProtocolVersion)
+			}
+			reply := map[string]any{
+				"id": request.ID, "type": "register", "protocol": 2, "graceMs": 60000,
+				"machine": map[string]any{"id": "test-machine"}, "problems": []any{},
+			}
+			for key, value := range test.answer {
+				reply[key] = value
+			}
+			if err := json.NewEncoder(daemon).Encode(reply); err != nil {
+				t.Fatal(err)
+			}
+			got := <-finished
+			var refusal RefusedError
+			switch {
+			case test.want == accepted && (got.err != nil || got.registration.ProtocolWarning != ""):
+				t.Fatalf("wanted a silent register, got warning %q and error %v", got.registration.ProtocolWarning, got.err)
+			case test.want == warned && (got.err != nil || !strings.Contains(got.registration.ProtocolWarning, Protocol)):
+				t.Fatalf("wanted a warning that names %s, got %q and error %v", Protocol, got.registration.ProtocolWarning, got.err)
+			case test.want == refused && !errors.As(got.err, &refusal):
+				t.Fatalf("wanted a refusal, got %v", got.err)
+			case test.want == broken && got.err == nil:
+				t.Fatal("accepted a protocolVersion that is not a string")
 			}
 		})
 	}

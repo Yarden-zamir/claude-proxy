@@ -52,6 +52,8 @@ type Service struct {
 	configured bool
 	serveError chan error
 	listen     func(string, string) (net.Listener, error)
+	// K-725: each protocol warning and refusal reason goes to the log once.
+	loggedOnce map[string]bool
 }
 
 func New(dataDir, kitshnCLI string) (*Service, error) {
@@ -70,7 +72,7 @@ func New(dataDir, kitshnCLI string) (*Service, error) {
 		return nil, err
 	}
 	core, _ := os.ReadFile(filepath.Join(dataDir, "config.yaml"))
-	return &Service{dataDir: dataDir, kitshnCLI: kitshnCLI, instance: instance, clientPath: filepath.Join(home, ".claude", "settings.json"), corePort: coreconfig.Port(core), access: kitshn.NewAccess(), listen: net.Listen, serveError: make(chan error, 1)}, nil
+	return &Service{dataDir: dataDir, kitshnCLI: kitshnCLI, instance: instance, clientPath: filepath.Join(home, ".claude", "settings.json"), corePort: coreconfig.Port(core), access: kitshn.NewAccess(), listen: net.Listen, serveError: make(chan error, 1), loggedOnce: map[string]bool{}}, nil
 }
 
 func loadInstance(dataDir string) (string, error) {
@@ -122,7 +124,13 @@ func (s *Service) Run(ctx context.Context) error {
 			if errors.Is(err, errListenerStopped) {
 				return err
 			}
-			log.Print("Kitshn provider connection unavailable")
+			// K-725: show a refusal once and keep the normal reconnect cadence,
+			// because the running daemon can change under the same binary.
+			if refused := (kitshn.RefusedError{}); errors.As(err, &refused) {
+				s.logOnce(refused.Error())
+			} else {
+				log.Print("Kitshn provider connection unavailable")
+			}
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -153,6 +161,9 @@ func (s *Service) connected(ctx context.Context) error {
 	cancel()
 	if err != nil {
 		return err
+	}
+	if registration.ProtocolWarning != "" {
+		s.logOnce(registration.ProtocolWarning)
 	}
 	if err := s.access.Connect(client, registration.IdentityHeaders); err != nil {
 		return err
@@ -222,6 +233,13 @@ func (s *Service) connected(ctx context.Context) error {
 				}
 			}
 		}
+	}
+}
+
+func (s *Service) logOnce(line string) {
+	if !s.loggedOnce[line] {
+		s.loggedOnce[line] = true
+		log.Print(line)
 	}
 }
 

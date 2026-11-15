@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os/exec"
 	"strconv"
@@ -29,6 +28,7 @@ var ErrDisconnected = errors.New("Kitshn provider is disconnected")
 type Registration struct {
 	Type            string   `json:"type"`
 	Protocol        int      `json:"protocol"`
+	ProtocolVersion *string  `json:"protocolVersion"`
 	GraceMS         int64    `json:"graceMs"`
 	IdentityHeaders []string `json:"identityHeaders"`
 	LinkSocket      *string  `json:"linkSocket"`
@@ -39,6 +39,8 @@ type Registration struct {
 		Desired map[string]placement.Parts `json:"desired"`
 	} `json:"saved"`
 	Problems []json.RawMessage `json:"problems"`
+	// ProtocolWarning names another minor of the daemon (K-725), for one log line.
+	ProtocolWarning string `json:"-"`
 }
 
 type Event struct {
@@ -170,7 +172,7 @@ func (c *Client) Call(ctx context.Context, kind string, fields map[string]any) (
 			return nil, errors.New("Kitshn refused the request")
 		}
 		if answer.Type == "error" && answer.Error != "" {
-			return nil, fmt.Errorf("Kitshn refused the request: %s", answer.Error)
+			return nil, RefusedError{answer.Error}
 		}
 		if answer.Type != kind {
 			return nil, errors.New("Kitshn refused the request")
@@ -255,7 +257,7 @@ func (c *Client) read() {
 
 func (c *Client) Register(ctx context.Context, instance string) (Registration, error) {
 	raw, err := c.Call(ctx, "register", map[string]any{
-		"protocol": 2, "provider": Provider, "instance": instance,
+		"protocol": 2, "protocolVersion": Protocol, "provider": Provider, "instance": instance,
 		"kinds": []any{
 			map[string]any{"id": "claude-proxy.endpoint", "name": "Claude proxy", "levels": map[string]string{"view": "use"}},
 			map[string]any{"id": placement.Kind, "name": "Proxy placement", "levels": map[string]string{}, "state": map[string]any{"schema": placement.Schema}},
@@ -268,6 +270,14 @@ func (c *Client) Register(ctx context.Context, instance string) (Registration, e
 	var answer Registration
 	if json.Unmarshal(raw, &answer) != nil || answer.Protocol != 2 || answer.Machine.ID == "" || answer.GraceMS <= 0 || len(answer.Problems) != 0 {
 		return Registration{}, errors.New("Kitshn did not accept the proxy provider")
+	}
+	daemonProtocol := legacyDaemonProtocol
+	if answer.ProtocolVersion != nil {
+		daemonProtocol = *answer.ProtocolVersion
+	}
+	// K-725: the running daemon's answer decides, not the kitshn binary on disk.
+	if answer.ProtocolWarning, err = matchDaemon(daemonProtocol); err != nil {
+		return Registration{}, err
 	}
 	go c.watchdog(time.Duration(answer.GraceMS) * time.Millisecond)
 	return answer, nil

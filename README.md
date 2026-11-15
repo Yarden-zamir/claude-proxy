@@ -41,6 +41,11 @@ The gateway discovers the daemon through `kitshn provider`. Registration supplie
 pipe. Every dial verifies the actual peer's Unix UID or Windows SID. Unix UID discovery follows Kitshn's existing
 `KITSHN_DAEMON_UID`, protected shared/runtime folder, and own-user precedence.
 
+Registration names kitshn protocol `2.3.0` (`Protocol` in `internal/kitshn/protocol.go`, K-724). The running daemon's
+answer decides: another minor logs one warning and continues, another major refuses and retries at the normal reconnect
+cadence. Update `Protocol` when a kitshn release changes `KITSHN_PROTOCOL`. Placement ignores circle parts (K-726),
+because placement belongs to a machine, not to a visitor.
+
 The publisher checks Kitshn's advertised identity headers through the live daemon, requires level `use` on `proxy`,
 then removes identity headers and injects only its own local core key. The resource maps a circle's `view` right to
 `use`: authorized machines may POST prompts. Allowed routes are model reads, messages and token counting. Management,
