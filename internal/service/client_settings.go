@@ -1,19 +1,27 @@
 package service
 
 import (
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"unicode/utf16"
+
+	"github.com/Yarden-zamir/claude-proxy/internal/gateway"
 )
 
-// Only these two user-level Claude settings belong to the proxy. Project
-// settings and unrelated user preferences remain under their existing owners.
+// keyHeader carries the proxy client key. Claude Code keeps its claude.ai login in
+// Authorization, so claude.ai connectors still load. The proxy replaces both headers
+// with the selected account before a request leaves this machine.
+const keyHeader = "x-api-key"
+
+// The proxy owns only ANTHROPIC_BASE_URL, the x-api-key line of
+// ANTHROPIC_CUSTOM_HEADERS and the absence of apiKeyHelper in user-level Claude
+// settings. Project settings and unrelated user preferences keep their owners.
+//
+// Limit: the key is copied into the settings file, so a key rotation reaches
+// Claude only when the provider writes the settings again (on its next start).
+// Revisit if Claude Code gains a command-based source for custom headers.
 func configureClient(path, dataDir, baseURL string) error {
 	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		path, err = filepath.EvalSymlinks(path)
@@ -31,6 +39,9 @@ func configureClient(path, dataDir, baseURL string) error {
 	if len(before) > 0 && json.Unmarshal(before, &settings) != nil {
 		return errors.New("existing Claude settings are not valid JSON")
 	}
+	if settings == nil {
+		settings = make(map[string]any)
+	}
 	environment := make(map[string]any)
 	if old, exists := settings["env"]; exists {
 		var valid bool
@@ -39,22 +50,18 @@ func configureClient(path, dataDir, baseURL string) error {
 			return errors.New("existing Claude environment settings are not an object")
 		}
 	}
-	keyFile := filepath.Join(dataDir, "client-key")
-	helper := "cat '" + strings.ReplaceAll(keyFile, "'", "'\\''") + "'"
-	if runtime.GOOS == "windows" {
-		script := "[Console]::Write(([IO.File]::ReadAllText('" + strings.ReplaceAll(keyFile, "'", "''") + "')).Trim())"
-		units := utf16.Encode([]rune(script))
-		encoded := make([]byte, len(units)*2)
-		for i, unit := range units {
-			binary.LittleEndian.PutUint16(encoded[i*2:], unit)
-		}
-		helper = "powershell.exe -NoProfile -EncodedCommand " + base64.StdEncoding.EncodeToString(encoded)
+	key, err := gateway.ReadKey(filepath.Join(dataDir, "client-key"))
+	if err != nil {
+		return err
 	}
-	if settings["apiKeyHelper"] == helper && environment["ANTHROPIC_BASE_URL"] == baseURL {
+	current, err := headerLines(environment["ANTHROPIC_CUSTOM_HEADERS"])
+	if err != nil {
+		return err
+	}
+	headers := strings.Join(append(keyLines(current, false), keyHeader+": "+key), "\n")
+	_, hasHelper := settings["apiKeyHelper"]
+	if !hasHelper && environment["ANTHROPIC_BASE_URL"] == baseURL && environment["ANTHROPIC_CUSTOM_HEADERS"] == headers {
 		return nil
-	}
-	if settings == nil {
-		settings = make(map[string]any)
 	}
 	backup := filepath.Join(dataDir, "claude-settings.before-provider.json")
 	if len(before) == 0 {
@@ -74,8 +81,41 @@ func configureClient(path, dataDir, baseURL string) error {
 		return err
 	}
 	environment["ANTHROPIC_BASE_URL"] = baseURL
-	settings["env"], settings["apiKeyHelper"] = environment, helper
+	environment["ANTHROPIC_CUSTOM_HEADERS"] = headers
+	settings["env"] = environment
+	// An apiKeyHelper replaces the claude.ai login and turns off claude.ai connectors.
+	delete(settings, "apiKeyHelper")
 	return writeClientSettings(path, settings)
+}
+
+// headerLines splits ANTHROPIC_CUSTOM_HEADERS, which holds one "Name: Value" pair per line.
+func headerLines(value any) ([]string, error) {
+	if value == nil {
+		return nil, nil
+	}
+	text, valid := value.(string)
+	if !valid {
+		return nil, errors.New("existing Claude custom headers are not a string")
+	}
+	var lines []string
+	for _, line := range strings.Split(text, "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines, nil
+}
+
+// keyLines returns the x-api-key lines when wanted is true, and all other lines otherwise.
+func keyLines(lines []string, wanted bool) []string {
+	var matched []string
+	for _, line := range lines {
+		name, _, _ := strings.Cut(line, ":")
+		if strings.EqualFold(strings.TrimSpace(name), keyHeader) == wanted {
+			matched = append(matched, line)
+		}
+	}
+	return matched
 }
 
 func writeClientSettings(path string, settings map[string]any) error {
@@ -102,8 +142,9 @@ func writeClientSettings(path string, settings map[string]any) error {
 	return os.Rename(temporary.Name(), path)
 }
 
-// RestoreClient restores the two proxy-owned settings from the first backup.
-// Preferences changed since installation, including other env keys, survive.
+// RestoreClient restores the proxy-owned settings from the first backup.
+// Preferences changed since installation, including other env keys and other
+// custom header lines, survive.
 func RestoreClient(path, dataDir string) error {
 	before, err := os.ReadFile(filepath.Join(dataDir, "claude-settings.before-provider.json"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -151,6 +192,19 @@ func RestoreClient(path, dataDir string) error {
 		environment["ANTHROPIC_BASE_URL"] = baseURL
 	} else {
 		delete(environment, "ANTHROPIC_BASE_URL")
+	}
+	currentHeaders, err := headerLines(environment["ANTHROPIC_CUSTOM_HEADERS"])
+	if err != nil {
+		return err
+	}
+	originalHeaders, err := headerLines(originalEnv["ANTHROPIC_CUSTOM_HEADERS"])
+	if err != nil {
+		return errors.New("the original Claude custom headers backup is invalid")
+	}
+	if headers := append(keyLines(currentHeaders, false), keyLines(originalHeaders, true)...); len(headers) > 0 {
+		environment["ANTHROPIC_CUSTOM_HEADERS"] = strings.Join(headers, "\n")
+	} else {
+		delete(environment, "ANTHROPIC_CUSTOM_HEADERS")
 	}
 	if len(environment) == 0 {
 		delete(settings, "env")

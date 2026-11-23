@@ -48,7 +48,7 @@ func newGateway(c Config) (*Gateway, error) {
 	}
 	g.local = makeProxy(local, transport, nil)
 	if c.Mode == "router" {
-		if _, err := readKey(c.KeyFile); err != nil {
+		if _, err := ReadKey(c.KeyFile); err != nil {
 			return nil, err
 		}
 	}
@@ -140,12 +140,20 @@ func allowed(r *http.Request) bool {
 		(r.Method == http.MethodPost && (path == "/v1/messages" || path == "/v1/messages/count_tokens"))
 }
 
+// validKey accepts the key in x-api-key or, when x-api-key is absent, as a bearer token.
+// With x-api-key present, the bearer is the caller's own claude.ai login and is ignored;
+// ServeHTTP removes it before the request goes upstream.
 func validKey(expected string, r *http.Request) bool {
-	key := r.Header.Get("X-Api-Key")
-	bearer := r.Header.Get("Authorization")
-	if bearer != "" {
-		scheme, token, ok := strings.Cut(bearer, " ")
-		if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" || (key != "" && key != token) {
+	keys := r.Header.Values("X-Api-Key")
+	if len(keys) > 1 {
+		return false
+	}
+	var key string
+	if len(keys) == 1 {
+		key = keys[0]
+	} else {
+		scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+		if !ok || !strings.EqualFold(scheme, "Bearer") {
 			return false
 		}
 		key = token
@@ -163,7 +171,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if g.config.Mode == "router" {
-		key, err := readKey(g.config.KeyFile)
+		key, err := ReadKey(g.config.KeyFile)
 		if err != nil {
 			http.Error(w, "Proxy authentication unavailable", http.StatusServiceUnavailable)
 			return
