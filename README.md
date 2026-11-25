@@ -83,6 +83,8 @@ them. `CLIPROXY_ARCHIVE_DIR` can supply an already downloaded archive; its check
 The installer adopts an existing local pool. Before installing, prepare this user's data directory with:
 
 - `bin/cli-proxy-api` (`.exe` on Windows), a loopback-only `config.yaml` and its local account authorizations;
+- in that `config.yaml`, `upstream.claude.header-defaults.native-entrypoints: ["t3-code"]`. Without it, the core
+  treats T3 Code sessions as an unknown client and replaces their Claude Code version with its pinned version;
 - a private `client-key` accepted by that core;
 - the installed Kitshn CLI, with this OS user allowed to register a provider.
 

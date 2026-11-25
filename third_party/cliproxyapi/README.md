@@ -1,8 +1,8 @@
 # CLIProxyAPI upstream
 
-The current installations use CLIProxyAPI v8.0.48, whose `v8.0.48` tag points to commit
-`dbb706215a3afd2f0ea3c96482d4233856466caa` in `router-for-me/CLIProxyAPI`. The hashes of the official release
-archives are in `checksums-v8.0.48.txt`; verify an archive against that file before extracting it. These hashes pin
+The current installations use CLIProxyAPI v8.1.3, whose `v8.1.3` tag points to commit
+`8cd6817b831f34caa593c76242d2c1f0674bf794` in `router-for-me/CLIProxyAPI`. The hashes of the official release
+archives are in `checksums-v8.1.3.txt`; verify an archive against that file before extracting it. These hashes pin
 the bytes to the reviewed release, not to a separate signature by the upstream author.
 
 For Claude sign-in, build the pinned source after applying `claude-loopback.patch`. The patch only changes the Claude

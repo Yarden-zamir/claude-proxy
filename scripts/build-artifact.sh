@@ -6,6 +6,8 @@ if [ "$#" -ne 2 ]; then
   exit 2
 fi
 
+# Update the checksum file in third_party/cliproxyapi together with this version.
+cliproxy_version=8.1.3
 target=$1
 output=$2
 case "$target" in
@@ -17,8 +19,8 @@ case "$target" in
 esac
 
 repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-archive="CLIProxyAPI_8.0.48_${upstream_os}_${upstream_arch}.${ext}"
-checksums="$repo_dir/third_party/cliproxyapi/checksums-v8.0.48.txt"
+archive="CLIProxyAPI_${cliproxy_version}_${upstream_os}_${upstream_arch}.${ext}"
+checksums="$repo_dir/third_party/cliproxyapi/checksums-v${cliproxy_version}.txt"
 expected=$(awk -v file="$archive" '$2 == file { print $1 }' "$checksums")
 if [ "${#expected}" -ne 64 ]; then
   echo "the pinned checksum is missing or duplicated for $archive" >&2
@@ -44,7 +46,7 @@ if [ -n "${CLIPROXY_ARCHIVE_DIR:-}" ] && [ -f "$CLIPROXY_ARCHIVE_DIR/$archive" ]
   cp -- "$CLIPROXY_ARCHIVE_DIR/$archive" "$stage/$archive"
 else
   curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 300 --max-filesize 134217728 \
-    "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.0.48/$archive" \
+    "https://github.com/router-for-me/CLIProxyAPI/releases/download/v${cliproxy_version}/$archive" \
     --output "$stage/$archive"
 fi
 if command -v sha256sum >/dev/null 2>&1; then
