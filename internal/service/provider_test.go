@@ -35,23 +35,7 @@ type fakeDaemonConfig struct {
 
 func startFakeDaemon(t *testing.T, cfg fakeDaemonConfig) (string, <-chan pluginEvent) {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "cp-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(dir)+len("/p.sock") >= 100 {
-		_ = os.RemoveAll(dir)
-		dir, err = os.MkdirTemp("/tmp", "cp-")
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sockPath := filepath.Join(dir, "p.sock")
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln, sockPath := listenFakePluginSocket(t)
 	t.Cleanup(func() { _ = ln.Close() })
 	events := make(chan pluginEvent, 64)
 	go func() {
@@ -244,7 +228,7 @@ func TestProviderBootstrapsOnceAndUsesTheDaemonForPublishingAccess(t *testing.T)
 			}
 			sockPath, events := startFakeDaemon(t, cfg)
 			t.Setenv("KITSHN_PLUGINS_SOCKET", sockPath)
-			s, err := New(dataDir, "/usr/local/bin/kitshn")
+			s, err := New(dataDir, filepath.Join(dataDir, "kitshn"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -344,7 +328,7 @@ func TestInvalidSharedRegistrationRetainsTheConnectionAndLastGoodPlacement(t *te
 		recoveryState: recoveryBlob,
 	})
 	t.Setenv("KITSHN_PLUGINS_SOCKET", sockPath)
-	s, err := New(dataDir, "/usr/local/bin/kitshn")
+	s, err := New(dataDir, filepath.Join(dataDir, "kitshn"))
 	if err != nil {
 		t.Fatal(err)
 	}
