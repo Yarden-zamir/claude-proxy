@@ -6,19 +6,14 @@ import (
 	"strings"
 )
 
-// Protocol is the KITSHN_PROTOCOL of @kitshn/local that this provider speaks (K-724).
-// Kitshn ships no Go package, so this repeats its value and port of matchProtocol.
-// Revisit when kitshn ships a Go package or a machine-readable protocol file per release.
-const Protocol = "2.3.0"
-
-// K-725: a daemon before K-724 names only its major.
-const legacyDaemonProtocol = "2.0.0"
+// Protocol is the V3_PROTOCOL of kitshn daemon v3 (packages/daemon/src/v3/protocol.ts).
+const Protocol = "3.0.0"
 
 const updateProvider = "install a claude-proxy release that speaks kitshn protocol " + Protocol
-const updateKitshn = "run kitshn rollout <version> (K-636)"
+const updateKitshn = "upgrade the kitshn daemon to v3"
 
 // RefusedError is a refusal that a retry does not fix until one side updates:
-// a daemon error reply, or another protocol major (K-725).
+// a daemon error reply, or another protocol major.
 type RefusedError struct{ Reason string }
 
 func (e RefusedError) Error() string { return "Kitshn refused the request: " + e.Reason }
@@ -42,7 +37,7 @@ func parseProtocol(text string) (protocolVersion, bool) {
 	return protocolVersion{numbers[0], numbers[1], numbers[2]}, true
 }
 
-// matchDaemon is matchProtocol of @kitshn/local with this provider as "ours".
+// matchDaemon checks the running kitshn daemon's protocol version against Protocol.
 // The same minor gives no warning. Another minor gives a warning to log once.
 // Another major or no version gives a RefusedError.
 func matchDaemon(daemon string) (warning string, err error) {
@@ -55,7 +50,7 @@ func matchDaemon(daemon string) (warning string, err error) {
 		if len(daemon) > 40 {
 			daemon = daemon[:40]
 		}
-		return "", RefusedError{fmt.Sprintf("the kitshn daemon names the kitshn protocol %q, which is no version; claude-proxy speaks %s. Update the kitshn daemon: %s (K-724).", daemon, Protocol, updateKitshn)}
+		return "", RefusedError{fmt.Sprintf("the kitshn daemon names the kitshn protocol %q, which is no version; claude-proxy speaks %s. Update the kitshn daemon: %s.", daemon, Protocol, updateKitshn)}
 	}
 	if own.major == other.major && own.minor == other.minor {
 		return "", nil
@@ -66,7 +61,7 @@ func matchDaemon(daemon string) (warning string, err error) {
 	}
 	pair := fmt.Sprintf("claude-proxy speaks kitshn protocol %s and the kitshn daemon speaks %s", Protocol, daemon)
 	if own.major != other.major {
-		return "", RefusedError{fmt.Sprintf("%s: the major versions differ, so claude-proxy refuses the kitshn daemon. Update %s: %s (K-724).", pair, older, update)}
+		return "", RefusedError{fmt.Sprintf("%s: the major versions differ, so claude-proxy refuses the kitshn daemon. Update %s: %s.", pair, older, update)}
 	}
-	return fmt.Sprintf("%s: %s ignores what it does not know. Update %s: %s (K-724).", pair, older, older, update), nil
+	return fmt.Sprintf("%s: %s ignores what it does not know. Update %s: %s.", pair, older, older, update), nil
 }

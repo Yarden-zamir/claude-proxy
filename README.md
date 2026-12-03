@@ -16,7 +16,7 @@ it does not require a new Kitshn deployment DSL or a new relay.
 | Linux | systemd user services; requires linger to be enabled for this user |
 | Windows | headless Task Scheduler tasks under the signed-in user; logon and 5-minute watchdog |
 
-Kitshn's existing protocol-2 desired state, kind `claude-proxy.settings`, holds placement:
+Kitshn v3's per-machine plugin state (`state` / `state-set` for plugin `claude-proxy`) holds placement:
 
 | Part | Accepted fields |
 | --- | --- |
@@ -31,25 +31,26 @@ machine-specific entries to the recipe. Desired state contains no secrets and gr
 ## Routing and access
 
 - **Publisher:** local Claude clients call its CLIProxyAPI directly. A separate loopback guard exposes the permitted
-  Anthropic paths through the registered Kitshn resource `proxy`.
+  Anthropic paths through the registered Kitshn card `claude-proxy-<machineId>` (`claude-proxy-endpoint`).
 - **Client:** local Claude clients authenticate to the loopback gateway using this machine's key. After a successful
-  `/v1/models` probe, it prefers `http://link/claude-proxy/<preferred-machine>/…` through Kitshn. It strips the local
-  application key before sending the request to the link. When the link is unavailable, it uses the local core.
+  `/v1/models` probe, it prefers `http://link/<cardId>/…` (default `claude-proxy-<preferred-machine>`, or the peer's
+  advertised `cardId` from `peers`/`reach-changed`) through Kitshn's `link.sock`. It strips the local application key
+  before sending the request to the link. When the link is unavailable, it uses the local core.
 - **Local:** the gateway uses only its local core.
 
-The gateway discovers the daemon through `kitshn provider`. Registration supplies the current link socket or Windows
-pipe. Every dial verifies the actual peer's Unix UID or Windows SID. Unix UID discovery follows Kitshn's existing
-`KITSHN_DAEMON_UID`, protected shared/runtime folder, and own-user precedence.
+The gateway connects directly to the kitshn v3 daemon over `plugins.sock` (or `KITSHN_PLUGINS_SOCKET`). Registration
+supplies the current link socket or Windows pipe and the peer reach list. Every dial verifies the actual peer's Unix
+UID or Windows SID. Unix UID discovery follows Kitshn's `KITSHN_DAEMON_UID`, protected shared/runtime folder, and
+own-user precedence.
 
-Registration names kitshn protocol `2.3.0` (`Protocol` in `internal/kitshn/protocol.go`, K-724). The running daemon's
+Registration names kitshn protocol `3.0.0` (`Protocol` in `internal/kitshn/protocol.go`). The running daemon's
 answer decides: another minor logs one warning and continues, another major refuses and retries at the normal reconnect
-cadence. Update `Protocol` when a kitshn release changes `KITSHN_PROTOCOL`. Placement ignores circle parts (K-726),
-because placement belongs to a machine, not to a visitor.
+cadence. Update `Protocol` when a kitshn release changes the daemon protocol.
 
-The publisher checks Kitshn's advertised identity headers through the live daemon, requires level `use` on `proxy`,
-then removes identity headers and injects only its own local core key. The resource maps a circle's `view` right to
-`use`: authorized machines may POST prompts. Allowed routes are model reads, messages and token counting. Management,
-OAuth and other API routes are blocked. A standalone guard cannot bypass provider authorization.
+The publisher checks Cloudflare Access identity headers (`cf-access-jwt-assertion`, `cf-access-client-id`,
+`cf-access-client-secret`, `cookie`) through the live daemon's `check` request on its `claude-proxy-<machineId>` card,
+then removes identity headers and injects only its own local core key. Allowed routes are model reads, messages and
+token counting. Management, OAuth and other API routes are blocked. A standalone guard cannot bypass authorization.
 
 Publishing creates a card in the tray. The owner must place it and approve access. A private circle should contain
 only the intended machine members. The installer does not create grants or move cards. If an old manual exposure
@@ -98,9 +99,9 @@ The installer detects the core's port from its existing configuration; `-proxy-p
 defaults to 8317 for local/client roles and 18318 for publishing. Use `-listen-port` when needed; core and gateway
 ports must differ. The data directory defaults to `~/.local/share/t3-claude-proxy` on every platform.
 
-Those role flags seed Kitshn once through atomic provider `desired-init`. Existing machine state, including `{}` or a
-concurrent owner disable, wins over installation flags. An older Kitshn version refuses initialization safely; the
-provider retains local fallback and retries after reconnecting to a supporting version. Subsequent changes belong in Kitshn. A local `placement-cache.json` allows fallback after a
+Those role flags seed Kitshn once through compare-and-swap `state-set` (`expectedRev: null`). Existing machine state, including `{}` or a
+concurrent owner disable, wins over installation flags. If the daemon is offline or refuses initialization, the
+provider retains local fallback and retries on the next connect. Subsequent changes belong in Kitshn. A local `placement-cache.json` allows fallback after a
 restart while the daemon is unavailable; it never authorizes a caller.
 
 Installation preserves an existing core service definition, starts a stopped or missing core, backs up the first

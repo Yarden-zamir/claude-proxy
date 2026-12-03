@@ -24,11 +24,13 @@ type Config struct {
 	KeyFile              string `json:"key_file,omitempty"`
 	LinkSocket           string `json:"link_socket,omitempty"`
 	PreferredMachine     string `json:"preferred_machine,omitempty"`
+	CardID               string `json:"card_id,omitempty"`
 	ProbeIntervalSeconds int    `json:"probe_interval_seconds,omitempty"`
 }
 
 var machineIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,127}$`)
-var linkPipeSuffixPattern = regexp.MustCompile(`(?i)-link-[0-9a-f]{16}$`)
+var cardIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+var linkPipeSuffixPattern = regexp.MustCompile(`(?i)-link(-[0-9a-f]{16})?$`)
 
 func ReadConfig(path string) (Config, error) {
 	f, err := os.Open(path)
@@ -70,7 +72,7 @@ func (c Config) Validate() error {
 		return errors.New("local_url must use a loopback IP")
 	}
 	if c.Mode == "guard" {
-		if c.KeyFile != "" || c.LinkSocket != "" || c.PreferredMachine != "" || c.ProbeIntervalSeconds != 0 {
+		if c.KeyFile != "" || c.LinkSocket != "" || c.PreferredMachine != "" || c.CardID != "" || c.ProbeIntervalSeconds != 0 {
 			return errors.New("router options cannot be set on a guard")
 		}
 		return nil
@@ -78,9 +80,15 @@ func (c Config) Validate() error {
 	if !filepath.IsAbs(c.KeyFile) {
 		return errors.New("router key_file must be an absolute path")
 	}
-	if c.LinkSocket != "" || c.PreferredMachine != "" {
-		if !machineIDPattern.MatchString(c.PreferredMachine) {
+	if c.LinkSocket != "" || c.PreferredMachine != "" || c.CardID != "" {
+		if c.CardID != "" && !cardIDPattern.MatchString(c.CardID) {
+			return errors.New("card_id must be a valid Kitshn card ID")
+		}
+		if c.PreferredMachine != "" && !machineIDPattern.MatchString(c.PreferredMachine) {
 			return errors.New("preferred_machine must be a Kitshn machine ID")
+		}
+		if c.CardID == "" && c.PreferredMachine == "" {
+			return errors.New("routing needs card_id or preferred_machine")
 		}
 		if runtime.GOOS == "windows" {
 			if !validLinkPipe(c.LinkSocket) {

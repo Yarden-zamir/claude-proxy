@@ -15,88 +15,177 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Yarden-zamir/claude-proxy/internal/kitshn"
 	"github.com/Yarden-zamir/claude-proxy/internal/placement"
 )
 
-// Run the test executable as a harmless `kitshn provider` process. No real
-// daemon, native service, account, user settings or network provider is touched.
-func TestMain(m *testing.M) {
-	if notify := os.Getenv("PROXY_TEST_PROVIDER_NOTIFY"); notify != "" && len(os.Args) == 2 && os.Args[1] == "provider" {
-		os.Exit(providerFixture(notify))
-	}
-	os.Exit(m.Run())
+type pluginEvent struct {
+	Type      string
+	Op        string
+	Blob      json.RawMessage
+	Exposures int
 }
 
-func providerFixture(notify string) int {
-	decoder, encoder := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
+type fakeDaemonConfig struct {
+	savedState      json.RawMessage
+	recoveryState   json.RawMessage
+	initRace        json.RawMessage
+	initUnsupported bool
+}
+
+func startFakeDaemon(t *testing.T, cfg fakeDaemonConfig) (string, <-chan pluginEvent) {
+	t.Helper()
+	ln, sockPath := listenFakePluginSocket(t)
+	t.Cleanup(func() { _ = ln.Close() })
+	events := make(chan pluginEvent, 64)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serveFakePluginConn(conn, cfg, events)
+		}
+	}()
+	return sockPath, events
+}
+
+func serveFakePluginConn(conn net.Conn, cfg fakeDaemonConfig, events chan<- pluginEvent) {
+	defer conn.Close()
+	decoder, encoder := json.NewDecoder(conn), json.NewEncoder(conn)
 	sentRecovery := false
 	for {
 		var request struct {
-			ID, Type string
-			Value    json.RawMessage
-			Requests []struct {
-				Key     string
-				Headers map[string]string
-			}
+			ID        string            `json:"id"`
+			Type      string            `json:"type"`
+			Op        string            `json:"op"`
+			Blob      json.RawMessage   `json:"blob"`
+			Exposures []json.RawMessage `json:"exposures"`
+			Headers   map[string]string `json:"headers"`
 		}
 		if err := decoder.Decode(&request); err != nil {
-			if errors.Is(err, io.EOF) {
-				return 0
-			}
-			return 1
+			return
 		}
-		data, _ := json.Marshal(map[string]any{"type": request.Type, "value": request.Value})
-		res, err := http.Post(notify, "application/json", strings.NewReader(string(data)))
-		if err != nil {
-			return 1
+		events <- pluginEvent{
+			Type:      request.Type,
+			Op:        request.Op,
+			Blob:      request.Blob,
+			Exposures: len(request.Exposures),
 		}
-		_ = res.Body.Close()
-		reply := map[string]any{"id": request.ID, "type": request.Type}
 		switch request.Type {
+		case "status":
+			_ = encoder.Encode(map[string]any{
+				"id":   request.ID,
+				"type": "reply",
+				"ok":   true,
+				"data": map[string]any{
+					"version":     "3.0.0",
+					"protocol":    kitshn.Protocol,
+					"connected":   true,
+					"machineId":   "test-machine-123",
+					"server":      "https://kit.example.com",
+					"plugins":     []any{},
+					"grantsCount": 0,
+				},
+			})
 		case "register":
-			desired := map[string]placement.Parts{}
-			if saved, exists := os.LookupEnv("PROXY_TEST_SAVED_MACHINE"); exists {
-				parts := placement.Parts{Machine: json.RawMessage(saved)}
-				if shared := os.Getenv("PROXY_TEST_SAVED_SHARED"); shared != "" {
-					parts.Shared = json.RawMessage(shared)
-				}
-				desired[placement.Kind] = parts
+			_ = encoder.Encode(map[string]any{
+				"id":   request.ID,
+				"type": "reply",
+				"ok":   true,
+				"data": map[string]any{
+					"protocol":   kitshn.Protocol,
+					"linkSocket": "/tmp/link.sock",
+					"peers":      []any{},
+				},
+			})
+			if len(cfg.savedState) > 0 {
+				_ = encoder.Encode(map[string]any{
+					"type": "state",
+					"blob": cfg.savedState,
+					"rev":  "1",
+				})
 			}
-			reply["graceMs"] = 60000
-			reply["protocol"], reply["identityHeaders"] = 2, []string{"x-proxy-fixture"}
-			reply["machine"], reply["saved"] = map[string]string{"id": "test-machine-123"}, map[string]any{"desired": desired}
-		case "desired-init":
-			reply["initialized"] = os.Getenv("PROXY_TEST_INIT_RACE") == ""
-			if os.Getenv("PROXY_TEST_INIT_UNSUPPORTED") != "" {
-				reply["type"], reply["error"] = "error", "unknown request type"
+		case "state-set":
+			if cfg.initUnsupported {
+				_ = encoder.Encode(map[string]any{
+					"id":    request.ID,
+					"type":  "reply",
+					"ok":    false,
+					"error": "the daemon is not connected to kitshn",
+				})
+				continue
+			}
+			if len(cfg.initRace) > 0 {
+				_ = encoder.Encode(map[string]any{
+					"id":    request.ID,
+					"type":  "reply",
+					"ok":    false,
+					"error": "The state of claude-proxy is at revision 1, not none.",
+				})
+				_ = encoder.Encode(map[string]any{
+					"type": "state",
+					"blob": cfg.initRace,
+					"rev":  "1",
+				})
+				continue
+			}
+			_ = encoder.Encode(map[string]any{
+				"id":   request.ID,
+				"type": "reply",
+				"ok":   true,
+				"data": nil,
+			})
+			_ = encoder.Encode(map[string]any{
+				"type": "state",
+				"blob": request.Blob,
+				"rev":  "1",
+			})
+		case "call-op":
+			_ = encoder.Encode(map[string]any{
+				"id":   request.ID,
+				"type": "reply",
+				"ok":   true,
+				"data": map[string]any{"ok": true},
+			})
+		case "expose":
+			_ = encoder.Encode(map[string]any{
+				"id":   request.ID,
+				"type": "reply",
+				"ok":   true,
+				"data": nil,
+			})
+			if !sentRecovery && len(cfg.recoveryState) > 0 {
+				sentRecovery = true
+				_ = encoder.Encode(map[string]any{
+					"type": "state",
+					"blob": cfg.recoveryState,
+					"rev":  "2",
+				})
 			}
 		case "check":
-			var results []any
-			for _, check := range request.Requests {
-				result := map[string]any{"key": check.Key, "anonymous": true}
-				if check.Headers["x-proxy-fixture"] == "synthetic-identity" {
-					result = map[string]any{"key": check.Key, "levels": map[string]string{"proxy": "use"}, "subject": map[string]string{"type": "machine"}, "until": time.Now().Add(time.Minute).UnixMilli()}
+			allowed := request.Headers["cf-access-jwt-assertion"] == "synthetic-identity"
+			var visitor any
+			var reason any = "anonymous"
+			if allowed {
+				visitor = map[string]any{
+					"leafId":     "leaf-1",
+					"verifier":   "place",
+					"externalId": "peer-machine",
+					"passkey":    false,
 				}
-				results = append(results, result)
+				reason = nil
 			}
-			reply["results"] = results
-		}
-		if encoder.Encode(reply) != nil {
-			return 1
-		}
-		if !sentRecovery && (request.Type == "upsert" || request.Type == "remove") && os.Getenv("PROXY_TEST_RECOVERY_MACHINE") != "" {
-			sentRecovery = true
-			if encoder.Encode(map[string]any{"type": "desired", "kind": placement.Kind, "state": placement.Parts{Machine: json.RawMessage(os.Getenv("PROXY_TEST_RECOVERY_MACHINE"))}}) != nil {
-				return 1
-			}
-		}
-		if request.Type == "desired-init" && os.Getenv("PROXY_TEST_INIT_UNSUPPORTED") == "" {
-			if owner := os.Getenv("PROXY_TEST_INIT_RACE"); owner != "" {
-				request.Value = json.RawMessage(owner)
-			}
-			if encoder.Encode(map[string]any{"type": "desired", "kind": placement.Kind, "state": placement.Parts{Machine: request.Value}}) != nil {
-				return 1
-			}
+			_ = encoder.Encode(map[string]any{
+				"id":   request.ID,
+				"type": "reply",
+				"ok":   true,
+				"data": map[string]any{
+					"allowed": allowed,
+					"visitor": visitor,
+					"reason":  reason,
+				},
+			})
 		}
 	}
 }
@@ -106,23 +195,19 @@ func TestProviderBootstrapsOnceAndUsesTheDaemonForPublishingAccess(t *testing.T)
 		name                        string
 		existing, race, unsupported bool
 	}{
-		{name: "absent"}, {name: "existing", existing: true}, {name: "concurrent owner disable", race: true}, {name: "old daemon", unsupported: true},
+		{name: "absent"},
+		{name: "existing", existing: true},
+		{name: "concurrent owner disable", race: true},
+		{name: "daemon offline", unsupported: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			existing := test.existing
-			if test.race {
-				t.Setenv("PROXY_TEST_INIT_RACE", "{}")
-			}
-			if test.unsupported {
-				t.Setenv("PROXY_TEST_INIT_UNSUPPORTED", "true")
-			}
 			dataDir := t.TempDir()
 			const key = "synthetic-core-key"
 			if err := os.WriteFile(filepath.Join(dataDir, "client-key"), []byte(key), 0600); err != nil {
 				t.Fatal(err)
 			}
 			core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("X-Api-Key") != key || r.Header.Get("X-Proxy-Fixture") != "" {
+				if r.Header.Get("X-Api-Key") != key || r.Header.Get("Cf-Access-Jwt-Assertion") != "" {
 					t.Error("publisher lost its local key or forwarded a visitor identity")
 				}
 				_, _ = io.WriteString(w, "synthetic-models")
@@ -134,31 +219,16 @@ func TestProviderBootstrapsOnceAndUsesTheDaemonForPublishingAccess(t *testing.T)
 			if err := os.WriteFile(filepath.Join(dataDir, "initial-placement.json"), seed, 0600); err != nil {
 				t.Fatal(err)
 			}
-			events := make(chan struct {
-				Type  string
-				Value json.RawMessage
-			}, 20)
-			notify := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var event struct {
-					Type  string
-					Value json.RawMessage
-				}
-				if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
-					t.Error(err)
-				}
-				events <- event
-				w.WriteHeader(http.StatusNoContent)
-			}))
-			defer notify.Close()
-			t.Setenv("PROXY_TEST_PROVIDER_NOTIFY", notify.URL)
-			if existing {
-				t.Setenv("PROXY_TEST_SAVED_MACHINE", "{}")
+			cfg := fakeDaemonConfig{initUnsupported: test.unsupported}
+			if test.existing {
+				cfg.savedState = json.RawMessage(`{"machine":{}}`)
 			}
-			executable, err := os.Executable()
-			if err != nil {
-				t.Fatal(err)
+			if test.race {
+				cfg.initRace = json.RawMessage(`{"machine":{}}`)
 			}
-			s, err := New(dataDir, executable)
+			sockPath, events := startFakeDaemon(t, cfg)
+			t.Setenv("KITSHN_PLUGINS_SOCKET", sockPath)
+			s, err := New(dataDir, filepath.Join(dataDir, "kitshn"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -183,29 +253,42 @@ func TestProviderBootstrapsOnceAndUsesTheDaemonForPublishingAccess(t *testing.T)
 			for !ready {
 				select {
 				case event := <-events:
-					if event.Type == "desired-init" {
+					if event.Type == "state-set" {
 						seeded = true
-						state, err := placement.Parse(placement.Parts{Machine: event.Value})
+						var parts placement.Parts
+						if err := json.Unmarshal(event.Blob, &parts); err != nil {
+							t.Fatal(err)
+						}
+						state, err := placement.Parse(parts)
 						if err != nil || state.Role != "publish" || state.ProxyPort != port {
 							t.Fatal("initial placement changed before reaching Kitshn")
 						}
 					}
-					ready = event.Type == "upsert" || (existing || test.race || test.unsupported) && event.Type == "remove"
+					if event.Type == "expose" {
+						if !test.existing && !test.race && !test.unsupported && event.Exposures == 1 {
+							ready = true
+						}
+						if (test.existing || test.race || test.unsupported) && event.Exposures == 0 {
+							ready = true
+						}
+					}
 				case <-ctx.Done():
-					t.Fatal("fixture provider never applied its placement")
+					t.Fatal("fixture daemon never applied its placement")
 				}
 			}
-			if seeded == existing {
+			if seeded == test.existing {
 				t.Fatal("installer state overrode Kitshn, or initial state was never sent")
 			}
 			_, seedErr := os.Stat(filepath.Join(dataDir, "initial-placement.json"))
 			if test.unsupported && seedErr != nil || !test.unsupported && !errors.Is(seedErr, os.ErrNotExist) {
 				t.Fatal("bootstrap file did not match conditional initialization outcome")
 			}
-			if !existing && !test.race && !test.unsupported {
+			if !test.existing && !test.race && !test.unsupported {
 				for _, identity := range []string{"", "synthetic-identity"} {
 					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+listener.Addr().String()+"/v1/models", nil)
-					req.Header.Set("X-Proxy-Fixture", identity)
+					if identity != "" {
+						req.Header.Set("Cf-Access-Jwt-Assertion", identity)
+					}
 					res, err := http.DefaultClient.Do(req)
 					if err != nil {
 						t.Fatal(err)
@@ -235,25 +318,17 @@ func TestInvalidSharedRegistrationRetainsTheConnectionAndLastGoodPlacement(t *te
 	port, _ := strconv.Atoi(text)
 	machine, _ := json.Marshal(map[string]any{"enabled": true, "role": "publish", "proxyPort": port})
 	recovered, _ := json.Marshal(map[string]any{"enabled": true, "role": "local", "proxyPort": port})
-	t.Setenv("PROXY_TEST_SAVED_MACHINE", string(machine))
-	t.Setenv("PROXY_TEST_SAVED_SHARED", `{"probeIntervalSeconds":1}`)
-	t.Setenv("PROXY_TEST_RECOVERY_MACHINE", string(recovered))
-	events := make(chan string, 20)
-	notify := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var event struct{ Type string }
-		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
-			t.Error(err)
-		}
-		events <- event.Type
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer notify.Close()
-	t.Setenv("PROXY_TEST_PROVIDER_NOTIFY", notify.URL)
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := New(dataDir, executable)
+	savedBlob, _ := json.Marshal(placement.Parts{
+		Machine: machine,
+		Shared:  json.RawMessage(`{"probeIntervalSeconds":1}`),
+	})
+	recoveryBlob, _ := json.Marshal(placement.Parts{Machine: recovered})
+	sockPath, events := startFakeDaemon(t, fakeDaemonConfig{
+		savedState:    savedBlob,
+		recoveryState: recoveryBlob,
+	})
+	t.Setenv("KITSHN_PLUGINS_SOCKET", sockPath)
+	s, err := New(dataDir, filepath.Join(dataDir, "kitshn"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,16 +352,18 @@ func TestInvalidSharedRegistrationRetainsTheConnectionAndLastGoodPlacement(t *te
 	for {
 		select {
 		case event := <-events:
-			switch event {
+			switch event.Type {
 			case "register":
 				registers++
-			case "upsert":
-				published = true
-			case "remove":
-				if !published || registers != 1 {
-					t.Fatal("bad shared state disconnected or lost the previous placement")
+			case "expose":
+				if event.Exposures == 1 {
+					published = true
+				} else if event.Exposures == 0 {
+					if !published || registers != 1 {
+						t.Fatal("bad shared state disconnected or lost the previous placement")
+					}
+					return
 				}
-				return
 			}
 		case <-ctx.Done():
 			t.Fatal("provider did not recover from invalid shared state on the same connection")

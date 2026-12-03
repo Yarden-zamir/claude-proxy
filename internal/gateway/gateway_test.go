@@ -320,7 +320,7 @@ func TestRouterStreamsSelectsFallbackAndNeverReplaysAnInterruptedRequest(t *test
 	if _, err := io.ReadFull(res.Body, first); err != nil || string(first) != "one" {
 		t.Fatalf("first stream chunk %q, %v", first, err)
 	}
-	if got := <-seen; got != "/claude-proxy/publisher-123/v1/messages?stream=1:hello" {
+	if got := <-seen; got != "/claude-proxy-publisher-123/v1/messages?stream=1:hello" {
 		t.Fatalf("primary path and body: %q", got)
 	}
 	close(release)

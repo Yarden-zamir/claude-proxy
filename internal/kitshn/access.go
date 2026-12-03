@@ -14,11 +14,14 @@ var (
 	errStaleCheck   = errors.New("Kitshn grants changed during the check")
 )
 
-// Access delegates identity verification to the daemon. An identity header
-// authorizes the publishing resource only after a fresh check grants its level.
+const grantTTL = 5 * time.Minute
+
+// Access delegates visitor verification to daemon v3 `check`. An identity header
+// authorizes the publishing endpoint only after a fresh check grants access on cardID.
 type Access struct {
 	mu      sync.Mutex
 	client  *Client
+	cardID  string
 	headers []string
 	version uint64
 	epoch   uint64
@@ -40,6 +43,7 @@ func (g Grant) StripIdentity(headers http.Header) {
 
 type accessSnapshot struct {
 	client  *Client
+	cardID  string
 	headers []string
 	version uint64
 	epoch   uint64
@@ -48,9 +52,9 @@ type accessSnapshot struct {
 
 func NewAccess() *Access { return &Access{changed: make(chan struct{})} }
 
-func (a *Access) Connect(client *Client, headers []string) error {
-	if client == nil || len(headers) == 0 || len(headers) > 16 {
-		return errors.New("Kitshn did not advertise identity headers")
+func (a *Access) Connect(client *Client, cardID string, headers []string) error {
+	if client == nil || cardID == "" || len(headers) == 0 || len(headers) > 16 {
+		return errors.New("Kitshn did not advertise card or identity headers")
 	}
 	for _, name := range headers {
 		if len(name) == 0 || len(name) > 128 || strings.IndexFunc(name, func(c rune) bool {
@@ -62,6 +66,7 @@ func (a *Access) Connect(client *Client, headers []string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.client = client
+	a.cardID = cardID
 	a.headers = append([]string(nil), headers...)
 	a.epoch++
 	a.signal()
@@ -73,6 +78,7 @@ func (a *Access) Disconnect(client *Client) {
 	defer a.mu.Unlock()
 	if a.client == client {
 		a.client = nil
+		a.cardID = ""
 		a.epoch++
 		a.signal()
 	}
@@ -97,7 +103,7 @@ func (a *Access) signal() {
 func (a *Access) snapshot() accessSnapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return accessSnapshot{a.client, a.headers, a.version, a.epoch, a.changed}
+	return accessSnapshot{a.client, a.cardID, a.headers, a.version, a.epoch, a.changed}
 }
 
 func (a *Access) Authorize(ctx context.Context, raw http.Header) (Grant, error) {
@@ -121,8 +127,6 @@ func (a *Access) Authorize(ctx context.Context, raw http.Header) (Grant, error) 
 	return a.checkCurrent(ctx, snapshot, headers)
 }
 
-// Unrelated grant changes may invalidate a reply without revoking this caller.
-// Retry briefly within one epoch; reconnects never authorize an earlier session.
 func (a *Access) checkCurrent(ctx context.Context, snapshot accessSnapshot, headers map[string]string) (Grant, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -152,7 +156,7 @@ func (a *Access) check(ctx context.Context, snapshot accessSnapshot, headers map
 	}
 	checkContext, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	result, err := snapshot.client.Check(checkContext, headers)
+	result, err := snapshot.client.Check(checkContext, snapshot.cardID, headers)
 	if err != nil {
 		return Grant{}, err
 	}
@@ -163,15 +167,11 @@ func (a *Access) check(ctx context.Context, snapshot accessSnapshot, headers map
 	if current.version != snapshot.version {
 		return Grant{}, errStaleCheck
 	}
-	if result.Anonymous || len(result.Refused) != 0 || result.Levels[Resource] != "use" ||
-		(result.Subject.Type != "machine" && result.Subject.Type != "person" && result.Subject.Type != "device") {
+	if !result.Allowed || result.Visitor == nil ||
+		(result.Visitor.Verifier != "place" && result.Visitor.Verifier != "person" && result.Visitor.Verifier != "token") {
 		return Grant{}, ErrAccessDenied
 	}
-	until := time.UnixMilli(result.Until)
-	if !until.After(time.Now()) {
-		return Grant{}, ErrAccessDenied
-	}
-	return Grant{until, snapshot.version, snapshot.epoch, headers}, nil
+	return Grant{time.Now().Add(grantTTL), snapshot.version, snapshot.epoch, headers}, nil
 }
 
 // Watch ends an active response on expiry, lost grants, or any disconnect. A
@@ -184,8 +184,6 @@ func (a *Access) Watch(ctx context.Context, grant Grant, lost context.CancelFunc
 			return
 		}
 		if snapshot.version != grant.version {
-			// A refresh cannot keep an expired grant alive while it waits or
-			// retries. A successful refresh before expiry establishes a new one.
 			checkContext, cancel := context.WithDeadline(ctx, grant.Until)
 			latest, err := a.checkCurrent(checkContext, snapshot, grant.headers)
 			cancel()
