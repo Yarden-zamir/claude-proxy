@@ -206,3 +206,113 @@ func TestAccessAuthorizeAndRevocation(t *testing.T) {
 		t.Fatalf("grant expired immediately: %+v", grant)
 	}
 }
+
+type opRequest struct {
+	ID        string         `json:"id"`
+	Type      string         `json:"type"`
+	Op        string         `json:"op"`
+	Input     map[string]any `json:"input"`
+	Exposures []struct {
+		CardID string `json:"cardId"`
+	} `json:"exposures"`
+}
+
+// fakeCards answers call-op and expose like daemon v3 with a kitshn that holds the cards in cards.
+func fakeCards(t *testing.T, daemon net.Conn, cards map[string]bool) <-chan opRequest {
+	t.Helper()
+	requests := make(chan opRequest, 16)
+	go func() {
+		decoder, encoder := json.NewDecoder(daemon), json.NewEncoder(daemon)
+		for {
+			var request opRequest
+			if decoder.Decode(&request) != nil {
+				return
+			}
+			requests <- request
+			reply := map[string]any{"type": "reply", "id": request.ID, "ok": true, "data": nil}
+			switch request.Op {
+			case "card.create":
+				cards["8be8e13b-0000-4000-8000-000000000001"] = true
+				reply["data"] = map[string]any{"cardId": "8be8e13b-0000-4000-8000-000000000001", "changeId": "c1"}
+			case "card.set_data":
+				if id, _ := request.Input["cardId"].(string); !cards[id] {
+					reply = map[string]any{"type": "reply", "id": request.ID, "ok": false, "error": "card.set_data: No card " + id + ".", "code": "not-found"}
+				}
+			}
+			_ = encoder.Encode(reply)
+		}
+	}()
+	return requests
+}
+
+// publish runs the publish steps of the service: EnsureCard, then Expose with the returned card ID.
+func publish(c *Client, cardID string) (string, error) {
+	cardID, err := c.EnsureCard(context.Background(), cardID, "mac-1", "https://kit.example.com")
+	if err != nil {
+		return cardID, err
+	}
+	return cardID, c.Expose(context.Background(), cardID, "mac-1", "https://kit.example.com", 8318)
+}
+
+func TestPublishCreatesOneCardAndExposesItsGeneratedID(t *testing.T) {
+	c, daemon := pipeClient(t)
+	cards := map[string]bool{}
+	requests := fakeCards(t, daemon, cards)
+	const created = "8be8e13b-0000-4000-8000-000000000001"
+
+	cardID, err := publish(c, "")
+	if err != nil || cardID != created {
+		t.Fatalf("first publish: card %q, error %v", cardID, err)
+	}
+	create := <-requests
+	if create.Op != "card.create" || create.Input["kind"] != CardKind || create.Input["roomId"] != "private" || create.Input["placeId"] != "mac-1" {
+		t.Fatalf("card.create input does not match the v3 schema: %+v", create.Input)
+	}
+	for _, field := range []string{"id", "public"} {
+		if _, ok := create.Input[field]; ok {
+			t.Fatalf("card.create sent %q, which v3 does not take", field)
+		}
+	}
+	if expose := <-requests; expose.Type != "expose" || len(expose.Exposures) != 1 || expose.Exposures[0].CardID != created {
+		t.Fatalf("expose did not name the created card: %+v", expose)
+	}
+
+	cardID, err = publish(c, created)
+	if err != nil || cardID != created {
+		t.Fatalf("second publish: card %q, error %v", cardID, err)
+	}
+	set := <-requests
+	if set.Op != "card.set_data" || set.Input["cardId"] != created || set.Input["data"] == nil || set.Input["body"] != nil {
+		t.Fatalf("second publish did not update the card with data: %+v", set)
+	}
+	if expose := <-requests; expose.Type != "expose" || expose.Exposures[0].CardID != created {
+		t.Fatalf("second publish created another card or exposed another ID: %+v", expose)
+	}
+
+	if err := c.Withdraw(context.Background(), created); err != nil {
+		t.Fatal(err)
+	}
+	if expose := <-requests; expose.Type != "expose" || len(expose.Exposures) != 0 {
+		t.Fatalf("withdraw kept an exposure: %+v", expose)
+	}
+	stopped := <-requests
+	data, _ := stopped.Input["data"].(map[string]any)
+	if stopped.Op != "card.set_data" || stopped.Input["cardId"] != created || data["status"] != "stopped" {
+		t.Fatalf("withdraw did not mark the card stopped: %+v", stopped)
+	}
+}
+
+func TestPublishCreatesANewCardWhenTheOwnerDeletedTheOldOne(t *testing.T) {
+	c, daemon := pipeClient(t)
+	requests := fakeCards(t, daemon, map[string]bool{})
+	cardID, err := c.EnsureCard(context.Background(), "deleted-card", "mac-1", "https://kit.example.com")
+	if err != nil || cardID != "8be8e13b-0000-4000-8000-000000000001" {
+		t.Fatalf("publish: card %q, error %v", cardID, err)
+	}
+	if first, second := <-requests, <-requests; first.Op != "card.set_data" || second.Op != "card.create" {
+		t.Fatalf("expected set_data then create, got %s then %s", first.Op, second.Op)
+	}
+	if err := c.Withdraw(context.Background(), "deleted-card"); err != nil {
+		t.Fatalf("withdraw of a deleted card failed: %v", err)
+	}
+}

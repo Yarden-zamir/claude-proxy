@@ -50,6 +50,8 @@ type Service struct {
 	lastCardID string
 	lastParts  placement.Parts
 	machineID  string
+	// cardID is this machine's endpoint card, persisted in cardIDFile; "" until the first publish creates it.
+	cardID     string
 	serverURL  string
 	peers      []kitshn.Peer
 	configured bool
@@ -74,8 +76,12 @@ func New(dataDir, kitshnCLI string) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	cardID, err := loadCardID(dataDir)
+	if err != nil {
+		return nil, err
+	}
 	core, _ := os.ReadFile(filepath.Join(dataDir, "config.yaml"))
-	return &Service{dataDir: dataDir, kitshnCLI: kitshnCLI, instance: instance, clientPath: filepath.Join(home, ".claude", "settings.json"), corePort: coreconfig.Port(core), access: kitshn.NewAccess(), listen: net.Listen, serveError: make(chan error, 1), loggedOnce: map[string]bool{}}, nil
+	return &Service{dataDir: dataDir, kitshnCLI: kitshnCLI, instance: instance, cardID: cardID, clientPath: filepath.Join(home, ".claude", "settings.json"), corePort: coreconfig.Port(core), access: kitshn.NewAccess(), listen: net.Listen, serveError: make(chan error, 1), loggedOnce: map[string]bool{}}, nil
 }
 
 func loadInstance(dataDir string) (string, error) {
@@ -107,6 +113,34 @@ func loadInstance(dataDir string) (string, error) {
 		return "", err
 	}
 	return value, closeErr
+}
+
+const cardIDFile = "kitshn-card-id"
+
+// loadCardID returns the persisted endpoint card ID, or "" when no publish created one yet.
+func loadCardID(dataDir string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(dataDir, cardIDFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	value := strings.TrimSpace(string(data))
+	if !validCardID(value) {
+		return "", fmt.Errorf("invalid Kitshn card ID in %s; delete the file to create a new card", cardIDFile)
+	}
+	return value, nil
+}
+
+// validCardID matches the kitshn v3 Id pattern ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$.
+func validCardID(value string) bool {
+	if value == "" || len(value) > 64 || value[0] == '_' || value[0] == '-' {
+		return false
+	}
+	return !strings.ContainsFunc(value, func(c rune) bool {
+		return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-')
+	})
 }
 
 func (s *Service) Run(ctx context.Context) error {
@@ -168,9 +202,11 @@ func (s *Service) connected(ctx context.Context) error {
 	if registration.ProtocolWarning != "" {
 		s.logOnce(registration.ProtocolWarning)
 	}
-	cardID := kitshn.CardID(registration.MachineID)
-	if err := s.access.Connect(client, cardID, kitshn.IdentityHeaders); err != nil {
-		return err
+	// With no card yet, Access stays disconnected and refuses every visitor until the first publish creates the card.
+	if s.cardID != "" {
+		if err := s.access.Connect(client, s.cardID, kitshn.IdentityHeaders); err != nil {
+			return err
+		}
 	}
 	s.serverURL = registration.Server
 	s.peers = registration.Peers
@@ -287,7 +323,8 @@ func decodeStateBlob(raw json.RawMessage) (placement.Parts, bool) {
 
 func (s *Service) peerCardID(preferredMachine string) string {
 	for _, peer := range s.peers {
-		if peer.MachineID == preferredMachine && strings.HasPrefix(peer.CardID, "claude-proxy") {
+		// A kitshn v3 card has a generated ID and the kind CardKind; a kitshn 2 peer has no kind.
+		if peer.MachineID == preferredMachine && (peer.Kind == kitshn.CardKind || strings.HasPrefix(peer.CardID, "claude-proxy")) {
 			return peer.CardID
 		}
 	}
@@ -309,10 +346,26 @@ func (s *Service) sync(ctx context.Context, client *kitshn.Client, parts placeme
 func (s *Service) report(ctx context.Context, client *kitshn.Client) error {
 	requestContext, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if s.lastState.Enabled && s.lastState.Role == "publish" {
-		return client.Publish(requestContext, s.machineID, s.serverURL, s.lastState.ListenPort)
+	if !s.lastState.Enabled || s.lastState.Role != "publish" {
+		return client.Withdraw(requestContext, s.cardID)
 	}
-	return client.Withdraw(requestContext, s.machineID)
+	cardID, err := client.EnsureCard(requestContext, s.cardID, s.machineID, s.serverURL)
+	if err != nil {
+		return err
+	}
+	var newCardErr error
+	if cardID != s.cardID {
+		// A new card: check visitors against its grants, and keep its ID so a restart does not create another card.
+		// Limit: a failed save is not retried in this session, so the next restart creates one more card.
+		// Revisit when the data directory can be unwritable for a long time.
+		s.cardID = cardID
+		newCardErr = errors.Join(s.saveCardID(cardID), s.access.Connect(client, cardID, kitshn.IdentityHeaders))
+	}
+	return errors.Join(newCardErr, client.Expose(requestContext, cardID, s.machineID, s.serverURL, s.lastState.ListenPort))
+}
+
+func (s *Service) saveCardID(cardID string) error {
+	return writeAtomic(s.dataDir, cardIDFile, []byte(cardID+"\n"))
 }
 
 func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, link string) error {
@@ -444,7 +497,12 @@ func (s *Service) cache(parts placement.Parts, machineID string) error {
 	if err != nil {
 		return err
 	}
-	temporary, err := os.CreateTemp(s.dataDir, ".placement-cache-")
+	return writeAtomic(s.dataDir, "placement-cache.json", data)
+}
+
+// writeAtomic replaces dir/name with data. os.CreateTemp creates the file with mode 0600.
+func writeAtomic(dir, name string, data []byte) error {
+	temporary, err := os.CreateTemp(dir, "."+name+"-")
 	if err != nil {
 		return err
 	}
@@ -457,5 +515,5 @@ func (s *Service) cache(parts placement.Parts, machineID string) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(temporary.Name(), filepath.Join(s.dataDir, "placement-cache.json"))
+	return os.Rename(temporary.Name(), filepath.Join(dir, name))
 }

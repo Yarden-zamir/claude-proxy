@@ -24,7 +24,11 @@ type pluginEvent struct {
 	Op        string
 	Blob      json.RawMessage
 	Exposures int
+	CardID    string
 }
+
+// fakeCardID is the generated ID that the fake daemon gives the card that card.create makes.
+const fakeCardID = "8be8e13b-0000-4000-8000-000000000123"
 
 type fakeDaemonConfig struct {
 	savedState      json.RawMessage
@@ -56,22 +60,30 @@ func serveFakePluginConn(conn net.Conn, cfg fakeDaemonConfig, events chan<- plug
 	sentRecovery := false
 	for {
 		var request struct {
-			ID        string            `json:"id"`
-			Type      string            `json:"type"`
-			Op        string            `json:"op"`
-			Blob      json.RawMessage   `json:"blob"`
-			Exposures []json.RawMessage `json:"exposures"`
-			Headers   map[string]string `json:"headers"`
+			ID        string          `json:"id"`
+			Type      string          `json:"type"`
+			Op        string          `json:"op"`
+			Blob      json.RawMessage `json:"blob"`
+			Exposures []struct {
+				CardID string `json:"cardId"`
+			} `json:"exposures"`
+			Headers map[string]string `json:"headers"`
+			CardID  string            `json:"cardId"`
 		}
 		if err := decoder.Decode(&request); err != nil {
 			return
 		}
-		events <- pluginEvent{
+		event := pluginEvent{
 			Type:      request.Type,
 			Op:        request.Op,
 			Blob:      request.Blob,
 			Exposures: len(request.Exposures),
+			CardID:    request.CardID,
 		}
+		if len(request.Exposures) > 0 {
+			event.CardID = request.Exposures[0].CardID
+		}
+		events <- event
 		switch request.Type {
 		case "status":
 			_ = encoder.Encode(map[string]any{
@@ -142,11 +154,15 @@ func serveFakePluginConn(conn net.Conn, cfg fakeDaemonConfig, events chan<- plug
 				"rev":  "1",
 			})
 		case "call-op":
+			var data any = map[string]any{"changeId": "c1"}
+			if request.Op == "card.create" {
+				data = map[string]any{"cardId": fakeCardID, "changeId": "c1"}
+			}
 			_ = encoder.Encode(map[string]any{
 				"id":   request.ID,
 				"type": "reply",
 				"ok":   true,
-				"data": map[string]any{"ok": true},
+				"data": data,
 			})
 		case "expose":
 			_ = encoder.Encode(map[string]any{
@@ -164,7 +180,7 @@ func serveFakePluginConn(conn net.Conn, cfg fakeDaemonConfig, events chan<- plug
 				})
 			}
 		case "check":
-			allowed := request.Headers["cf-access-jwt-assertion"] == "synthetic-identity"
+			allowed := request.Headers["cf-access-jwt-assertion"] == "synthetic-identity" && request.CardID == fakeCardID
 			var visitor any
 			var reason any = "anonymous"
 			if allowed {
@@ -266,6 +282,9 @@ func TestProviderBootstrapsOnceAndUsesTheDaemonForPublishingAccess(t *testing.T)
 					}
 					if event.Type == "expose" {
 						if !test.existing && !test.race && !test.unsupported && event.Exposures == 1 {
+							if event.CardID != fakeCardID {
+								t.Fatalf("expose named card %q, not the created card", event.CardID)
+							}
 							ready = true
 						}
 						if (test.existing || test.race || test.unsupported) && event.Exposures == 0 {
@@ -284,6 +303,9 @@ func TestProviderBootstrapsOnceAndUsesTheDaemonForPublishingAccess(t *testing.T)
 				t.Fatal("bootstrap file did not match conditional initialization outcome")
 			}
 			if !test.existing && !test.race && !test.unsupported {
+				if persisted, err := os.ReadFile(filepath.Join(dataDir, cardIDFile)); err != nil || strings.TrimSpace(string(persisted)) != fakeCardID {
+					t.Fatalf("created card ID was not persisted: %q, %v", persisted, err)
+				}
 				for _, identity := range []string{"", "synthetic-identity"} {
 					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+listener.Addr().String()+"/v1/models", nil)
 					if identity != "" {
