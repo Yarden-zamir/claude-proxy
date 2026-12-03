@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Yarden-zamir/claude-proxy/internal/kitshn"
 	"github.com/Yarden-zamir/claude-proxy/internal/placement"
 )
 
@@ -108,5 +109,37 @@ func TestPlacementSurvivesReconnectAndInvalidStateCannotReplaceIt(t *testing.T) 
 	if res, err := client.Get("http://" + address + "/"); err == nil {
 		_ = res.Body.Close()
 		t.Fatal("disabled assignment left a listener running")
+	}
+}
+
+func TestPeerCardIDFindsAV3PeerByKind(t *testing.T) {
+	s := &Service{peers: []kitshn.Peer{
+		{CardID: "11111111-0000-4000-8000-000000000000", MachineID: "vps", Kind: "t3code-thread"},
+		{CardID: "8be8e13b-0000-4000-8000-000000000000", MachineID: "vps", Kind: kitshn.CardKind},
+		{CardID: "claude-proxy-mac", MachineID: "mac"},
+	}}
+	for machine, want := range map[string]string{
+		"vps":   "8be8e13b-0000-4000-8000-000000000000",
+		"mac":   "claude-proxy-mac",
+		"other": kitshn.CardID("other"),
+	} {
+		if got := s.peerCardID(machine); got != want {
+			t.Errorf("peerCardID(%q) = %q, want %q", machine, got, want)
+		}
+	}
+}
+
+func TestLoadCardIDRefusesAnInvalidFile(t *testing.T) {
+	dataDir := t.TempDir()
+	if got, err := loadCardID(dataDir); got != "" || err != nil {
+		t.Fatalf("missing file: %q, %v", got, err)
+	}
+	for content, valid := range map[string]bool{"8be8e13b-0000-4000-8000-000000000000\n": true, "\n": false, "../x": false} {
+		if err := os.WriteFile(filepath.Join(dataDir, cardIDFile), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadCardID(dataDir); (err == nil) != valid {
+			t.Errorf("loadCardID(%q) error %v, want valid %v", content, err, valid)
+		}
 	}
 }

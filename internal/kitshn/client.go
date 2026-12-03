@@ -34,6 +34,8 @@ type Peer struct {
 	CardID    string `json:"cardId"`
 	MachineID string `json:"machineId"`
 	Address   string `json:"address"`
+	// Kind is optional on the wire: a Worker from before it sends no kind.
+	Kind string `json:"kind"`
 }
 
 type Registration struct {
@@ -171,13 +173,14 @@ func (c *Client) Call(ctx context.Context, kind string, fields map[string]any) (
 			OK    bool            `json:"ok"`
 			Data  json.RawMessage `json:"data"`
 			Error string          `json:"error"`
+			Code  string          `json:"code"`
 		}
 		if json.Unmarshal(raw, &answer) != nil || answer.Type != "reply" {
 			return nil, errors.New("Kitshn returned an invalid reply")
 		}
 		if !answer.OK {
 			if answer.Error != "" {
-				return nil, RefusedError{answer.Error}
+				return nil, RefusedError{Reason: answer.Error, Code: answer.Code}
 			}
 			return nil, errors.New("Kitshn refused the request")
 		}
@@ -327,7 +330,8 @@ func (c *Client) Check(ctx context.Context, cardID string, headers map[string]st
 	return result, nil
 }
 
-// CardID returns the deterministic v3 card ID for this machine's proxy endpoint.
+// CardID is the card ID that a peer of kitshn 2 used. Kitshn v3 generates card IDs, so a client uses
+// this only when the reach list has no claude-proxy card for its preferred machine.
 func CardID(machineID string) string {
 	return "claude-proxy-" + machineID
 }
@@ -346,41 +350,66 @@ func EndpointHostname(serverURL, machineID string) string {
 	return fmt.Sprintf("claude-proxy-%s.%s", machineID, zone)
 }
 
-// Publish ensures this machine's claude-proxy-endpoint card exists and exposes its loopback port.
-func (c *Client) Publish(ctx context.Context, machineID, serverURL string, port int) error {
-	cardID := CardID(machineID)
-	hostname := EndpointHostname(serverURL, machineID)
-	body := map[string]any{
-		"title":  "Claude proxy",
-		"status": "online",
-	}
+func endpointBody(status, hostname string) map[string]any {
+	body := map[string]any{"title": "Claude proxy", "status": status}
 	if hostname != "" {
 		body["address"] = hostname
 	}
+	return body
+}
+
+func (c *Client) setData(ctx context.Context, cardID string, data map[string]any) error {
 	_, err := c.Call(ctx, "call-op", map[string]any{
-		"op": "card.create",
-		"input": map[string]any{
-			"id":      cardID,
-			"kind":    CardKind,
-			"placeId": machineID,
-			"roomId":  "private",
-			"public":  false,
-			"body":    body,
-		},
+		"op":    "card.set_data",
+		"input": map[string]any{"cardId": cardID, "data": data},
 	})
-	if err != nil {
-		// Card may already exist: update its data in place.
-		if _, setErr := c.Call(ctx, "call-op", map[string]any{
-			"op":    "card.set_data",
-			"input": map[string]any{"cardId": cardID, "body": body},
-		}); setErr != nil {
-			return setErr
+	return err
+}
+
+func isNotFound(err error) bool {
+	refused := RefusedError{}
+	return errors.As(err, &refused) && refused.Code == "not-found"
+}
+
+// EnsureCard marks the endpoint card cardID online, or creates the card when cardID is "" or kitshn
+// has no such card. It returns the card ID in use, which the caller persists before it calls Expose.
+func (c *Client) EnsureCard(ctx context.Context, cardID, machineID, serverURL string) (string, error) {
+	body := endpointBody("online", EndpointHostname(serverURL, machineID))
+	if cardID != "" {
+		err := c.setData(ctx, cardID, body)
+		if isNotFound(err) {
+			cardID = "" // The owner deleted the card: create a new one.
+		} else if err != nil {
+			return cardID, err
 		}
 	}
+	if cardID == "" {
+		// A bare plugin call may create only a card of its own kind, in Private, on its own machine.
+		raw, err := c.Call(ctx, "call-op", map[string]any{
+			"op":    "card.create",
+			"input": map[string]any{"kind": CardKind, "roomId": "private", "placeId": machineID, "body": body},
+		})
+		if err != nil {
+			return "", err
+		}
+		var created struct {
+			CardID string `json:"cardId"`
+		}
+		if json.Unmarshal(raw, &created) != nil || created.CardID == "" {
+			return "", errors.New("Kitshn card.create returned no cardId")
+		}
+		cardID = created.CardID
+	}
+	return cardID, nil
+}
+
+// Expose sends the tunnel exposure of the loopback port through the card cardID.
+func (c *Client) Expose(ctx context.Context, cardID, machineID, serverURL string, port int) error {
+	hostname := EndpointHostname(serverURL, machineID)
 	if hostname == "" {
 		return nil
 	}
-	_, err = c.Call(ctx, "expose", map[string]any{
+	_, err := c.Call(ctx, "expose", map[string]any{
 		"exposures": []any{
 			map[string]any{
 				"kind":     "tunnel",
@@ -393,13 +422,15 @@ func (c *Client) Publish(ctx context.Context, machineID, serverURL string, port 
 	return err
 }
 
-// Withdraw removes the tunnel exposure and marks the endpoint card stopped.
-func (c *Client) Withdraw(ctx context.Context, machineID string) error {
+// Withdraw removes the tunnel exposure and marks the endpoint card cardID stopped.
+// It skips the card when cardID is "" or kitshn no longer has it.
+func (c *Client) Withdraw(ctx context.Context, cardID string) error {
 	_, err := c.Call(ctx, "expose", map[string]any{"exposures": []any{}})
-	cardID := CardID(machineID)
-	_, _ = c.Call(ctx, "call-op", map[string]any{
-		"op":    "card.set_data",
-		"input": map[string]any{"cardId": cardID, "body": map[string]any{"title": "Claude proxy", "status": "stopped"}},
-	})
+	if cardID == "" {
+		return err
+	}
+	if setErr := c.setData(ctx, cardID, endpointBody("stopped", "")); setErr != nil && !isNotFound(setErr) {
+		err = errors.Join(err, setErr)
+	}
 	return err
 }

@@ -31,10 +31,13 @@ machine-specific entries to the recipe. Desired state contains no secrets and gr
 ## Routing and access
 
 - **Publisher:** local Claude clients call its CLIProxyAPI directly. A separate loopback guard exposes the permitted
-  Anthropic paths through the registered Kitshn card `claude-proxy-<machineId>` (`claude-proxy-endpoint`).
+  Anthropic paths through this machine's Kitshn card of the kind `claude-proxy-endpoint`. Kitshn generates the card ID
+  on the first publish. The gateway keeps it in `<dataDir>/kitshn-card-id` and creates a new card only when Kitshn no
+  longer has that card.
 - **Client:** local Claude clients authenticate to the loopback gateway using this machine's key. After a successful
-  `/v1/models` probe, it prefers `http://link/<cardId>/…` (default `claude-proxy-<preferred-machine>`, or the peer's
-  advertised `cardId` from `peers`/`reach-changed`) through Kitshn's `link.sock`. It strips the local application key
+  `/v1/models` probe, it prefers `http://link/<cardId>/…` (the `cardId` of the preferred machine's
+  `claude-proxy-endpoint` peer from `peers`/`reach-changed`, else `claude-proxy-<preferred-machine>`) through Kitshn's
+  `link.sock`. It strips the local application key
   before sending the request to the link. When the link is unavailable, it uses the local core.
 - **Local:** the gateway uses only its local core.
 
@@ -48,7 +51,7 @@ answer decides: another minor logs one warning and continues, another major refu
 cadence. Update `Protocol` when a kitshn release changes the daemon protocol.
 
 The publisher checks Cloudflare Access identity headers (`cf-access-jwt-assertion`, `cf-access-client-id`,
-`cf-access-client-secret`, `cookie`) through the live daemon's `check` request on its `claude-proxy-<machineId>` card,
+`cf-access-client-secret`, `cookie`) through the live daemon's `check` request on its endpoint card,
 then removes identity headers and injects only its own local core key. Allowed routes are model reads, messages and
 token counting. Management, OAuth and other API routes are blocked. A standalone guard cannot bypass authorization.
 
