@@ -1,64 +1,69 @@
-// Package kitshn speaks protocol 2 through the supported `kitshn provider`
-// command. The CLI discovers and verifies the daemon's control socket.
+// Package kitshn speaks kitshn v3 (protocol 3.0.0) directly over the daemon's
+// local plugins.sock (newline-delimited JSON).
 package kitshn
 
 import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
-	"os/exec"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
-
-	"github.com/Yarden-zamir/claude-proxy/internal/placement"
 )
 
 const Provider = "claude-proxy"
-const Resource = "proxy"
+const CardKind = "claude-proxy-endpoint"
 
-var ErrDisconnected = errors.New("Kitshn provider is disconnected")
+var ErrDisconnected = errors.New("Kitshn plugin socket is disconnected")
+
+// IdentityHeaders are the Cloudflare Access headers that daemon v3 `check` verifies.
+var IdentityHeaders = []string{
+	"cf-access-jwt-assertion",
+	"cf-access-client-id",
+	"cf-access-client-secret",
+	"cookie",
+}
+
+type Peer struct {
+	CardID    string `json:"cardId"`
+	MachineID string `json:"machineId"`
+	Address   string `json:"address"`
+}
 
 type Registration struct {
-	Type            string   `json:"type"`
-	Protocol        int      `json:"protocol"`
-	ProtocolVersion *string  `json:"protocolVersion"`
-	GraceMS         int64    `json:"graceMs"`
-	IdentityHeaders []string `json:"identityHeaders"`
-	LinkSocket      *string  `json:"linkSocket"`
-	Machine         struct {
-		ID string `json:"id"`
-	} `json:"machine"`
-	Saved struct {
-		Desired map[string]placement.Parts `json:"desired"`
-	} `json:"saved"`
-	Problems []json.RawMessage `json:"problems"`
-	// ProtocolWarning names another minor of the daemon (K-725), for one log line.
-	ProtocolWarning string `json:"-"`
+	Protocol        string
+	LinkSocket      string
+	MachineID       string
+	Server          string
+	Peers           []Peer
+	ProtocolWarning string
 }
 
 type Event struct {
-	Type   string          `json:"type"`
-	Kind   string          `json:"kind"`
-	State  placement.Parts `json:"state"`
-	Paused bool            `json:"paused"`
+	Type    string          `json:"type"`
+	Blob    json.RawMessage `json:"blob,omitempty"`
+	Rev     *string         `json:"rev,omitempty"`
+	CardIDs []string        `json:"cardIds,omitempty"`
+	Peers   []Peer          `json:"peers,omitempty"`
+}
+
+type Visitor struct {
+	LeafID     string `json:"leafId"`
+	Verifier   string `json:"verifier"`
+	ExternalID string `json:"externalId"`
+	Passkey    bool   `json:"passkey"`
 }
 
 type CheckResult struct {
-	Key       string            `json:"key"`
-	Levels    map[string]string `json:"levels"`
-	Until     int64             `json:"until"`
-	Anonymous bool              `json:"anonymous"`
-	Refused   json.RawMessage   `json:"refused"`
-	Subject   struct {
-		Type string `json:"type"`
-	} `json:"subject"`
+	Allowed bool     `json:"allowed"`
+	Visitor *Visitor `json:"visitor"`
+	Reason  *string  `json:"reason"`
 }
 
 type writeRequest struct {
@@ -77,31 +82,25 @@ type Client struct {
 	sequence  atomic.Uint64
 	mu        sync.Mutex
 	pending   map[string]chan json.RawMessage
-	lastRead  time.Time
 }
 
-func Start(ctx context.Context, executable string) (*Client, error) {
-	command := exec.Command(executable, "provider")
-	input, err := command.StdinPipe()
+// Start dials the kitshn daemon v3 plugin socket (KITSHN_PLUGINS_SOCKET or the
+// platform default). The legacy executable argument is accepted for flag compatibility.
+func Start(ctx context.Context, _ string) (*Client, error) {
+	path, err := DefaultPluginsSocket()
 	if err != nil {
-		return nil, errors.New("cannot open Kitshn provider input")
+		return nil, err
 	}
-	output, err := command.StdoutPipe()
+	return StartAt(ctx, path)
+}
+
+// StartAt dials a specific plugin socket path.
+func StartAt(ctx context.Context, socketPath string) (*Client, error) {
+	conn, err := dialPluginsSocket(ctx, socketPath)
 	if err != nil {
-		_ = input.Close()
-		return nil, errors.New("cannot open Kitshn provider output")
+		return nil, errors.New("cannot connect to Kitshn plugins.sock")
 	}
-	command.Stderr = io.Discard // Never copy daemon data into proxy request logs.
-	if err := command.Start(); err != nil {
-		_ = input.Close()
-		_ = output.Close()
-		return nil, errors.New("cannot start Kitshn provider")
-	}
-	client := newClient(input, output, func() {
-		// This is only the child captured at spawn, never a process found by name.
-		_ = command.Process.Kill()
-	})
-	go func() { _ = command.Wait(); client.Close() }()
+	client := newClient(conn, conn, func() { _ = conn.Close() })
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -114,9 +113,13 @@ func Start(ctx context.Context, executable string) (*Client, error) {
 
 func newClient(input io.WriteCloser, output io.ReadCloser, stop func()) *Client {
 	client := &Client{
-		input: input, output: output, stop: stop, done: make(chan struct{}),
-		events: make(chan Event, 32), writes: make(chan writeRequest, 64),
-		pending: make(map[string]chan json.RawMessage), lastRead: time.Now(),
+		input:   input,
+		output:  output,
+		stop:    stop,
+		done:    make(chan struct{}),
+		events:  make(chan Event, 32),
+		writes:  make(chan writeRequest, 64),
+		pending: make(map[string]chan json.RawMessage),
 	}
 	go client.read()
 	go client.write()
@@ -137,8 +140,7 @@ func (c *Client) Close() {
 	})
 }
 
-// Call correlates replies even when concurrent checks finish out of order.
-// Cancellation removes the pending call without disturbing other sessions.
+// Call sends one plugin-socket request and waits for its matching `reply` frame.
 func (c *Client) Call(ctx context.Context, kind string, fields map[string]any) (json.RawMessage, error) {
 	id := "q" + strconv.FormatUint(c.sequence.Add(1), 10)
 	message := make(map[string]any, len(fields)+2)
@@ -165,19 +167,21 @@ func (c *Client) Call(ctx context.Context, kind string, fields map[string]any) (
 	select {
 	case raw := <-reply:
 		var answer struct {
-			Type  string
-			Error string
+			Type  string          `json:"type"`
+			OK    bool            `json:"ok"`
+			Data  json.RawMessage `json:"data"`
+			Error string          `json:"error"`
 		}
-		if json.Unmarshal(raw, &answer) != nil {
+		if json.Unmarshal(raw, &answer) != nil || answer.Type != "reply" {
+			return nil, errors.New("Kitshn returned an invalid reply")
+		}
+		if !answer.OK {
+			if answer.Error != "" {
+				return nil, RefusedError{answer.Error}
+			}
 			return nil, errors.New("Kitshn refused the request")
 		}
-		if answer.Type == "error" && answer.Error != "" {
-			return nil, RefusedError{answer.Error}
-		}
-		if answer.Type != kind {
-			return nil, errors.New("Kitshn refused the request")
-		}
-		return raw, nil
+		return answer.Data, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-c.done:
@@ -205,12 +209,9 @@ func (c *Client) write() {
 func (c *Client) read() {
 	defer c.Close()
 	scanner := bufio.NewScanner(c.output)
-	// Matches Kitshn's protocol-2 line limit; unknown fields/events are additive.
-	scanner.Buffer(make([]byte, 4096), 17*1024*1024+1)
+	// Matches daemon v3 MAX_LINE_BYTES (1 MiB).
+	scanner.Buffer(make([]byte, 4096), 1024*1024+1)
 	for scanner.Scan() {
-		c.mu.Lock()
-		c.lastRead = time.Now()
-		c.mu.Unlock()
 		var message struct {
 			ID   string `json:"id"`
 			Type string `json:"type"`
@@ -218,7 +219,7 @@ func (c *Client) read() {
 		if json.Unmarshal(scanner.Bytes(), &message) != nil {
 			return
 		}
-		if message.ID != "" {
+		if message.Type == "reply" && message.ID != "" {
 			c.mu.Lock()
 			reply := c.pending[message.ID]
 			delete(c.pending, message.ID)
@@ -228,18 +229,8 @@ func (c *Client) read() {
 			}
 			continue
 		}
-		if message.Type == "ping" {
-			select {
-			case c.writes <- writeRequest{context.Background(), []byte("{\"type\":\"pong\"}\n")}:
-			case <-c.done:
-				return
-			default:
-				return // Never deadlock the reader behind a stalled daemon.
-			}
-			continue
-		}
 		switch message.Type {
-		case "desired", "grants-changed", "sync", "reach":
+		case "state", "grants-changed", "reach-changed":
 			var event Event
 			if json.Unmarshal(scanner.Bytes(), &event) != nil {
 				return
@@ -249,115 +240,166 @@ func (c *Client) read() {
 			case <-c.done:
 				return
 			default:
-				return // Losing a revocation must disconnect, never silently drop it.
+				return // Losing a revocation or state push must disconnect, never silently drop it.
 			}
 		}
 	}
 }
 
-func (c *Client) Register(ctx context.Context, instance string) (Registration, error) {
-	raw, err := c.Call(ctx, "register", map[string]any{
-		"protocol": 2, "protocolVersion": Protocol, "provider": Provider, "instance": instance,
-		"kinds": []any{
-			map[string]any{"id": "claude-proxy.endpoint", "name": "Claude proxy", "levels": map[string]string{"view": "use"}},
-			map[string]any{"id": placement.Kind, "name": "Proxy placement", "levels": map[string]string{}, "state": map[string]any{"schema": placement.Schema}},
-		},
-		"commands": []any{}, "resources": []any{},
+// Register queries daemon status (for machineId and server) and registers the
+// claude-proxy plugin over plugins.sock.
+func (c *Client) Register(ctx context.Context) (Registration, error) {
+	statusRaw, err := c.Call(ctx, "status", nil)
+	if err != nil {
+		return Registration{}, err
+	}
+	var status struct {
+		Protocol  string `json:"protocol"`
+		MachineID string `json:"machineId"`
+		Server    string `json:"server"`
+	}
+	if json.Unmarshal(statusRaw, &status) != nil || status.MachineID == "" {
+		return Registration{}, errors.New("Kitshn daemon status missing machineId")
+	}
+	warning, err := matchDaemon(status.Protocol)
+	if err != nil {
+		return Registration{}, err
+	}
+
+	regRaw, err := c.Call(ctx, "register", map[string]any{
+		"plugin":  Provider,
+		"version": Protocol,
+		"ops":     []any{},
 	})
 	if err != nil {
 		return Registration{}, err
 	}
-	var answer Registration
-	if json.Unmarshal(raw, &answer) != nil || answer.Protocol != 2 || answer.Machine.ID == "" || answer.GraceMS <= 0 || len(answer.Problems) != 0 {
-		return Registration{}, errors.New("Kitshn did not accept the proxy provider")
+	var reg struct {
+		Protocol   string `json:"protocol"`
+		LinkSocket string `json:"linkSocket"`
+		Peers      []Peer `json:"peers"`
 	}
-	daemonProtocol := legacyDaemonProtocol
-	if answer.ProtocolVersion != nil {
-		daemonProtocol = *answer.ProtocolVersion
+	if json.Unmarshal(regRaw, &reg) != nil || reg.Protocol == "" {
+		return Registration{}, errors.New("Kitshn did not accept the proxy plugin")
 	}
-	// K-725: the running daemon's answer decides, not the kitshn binary on disk.
-	if answer.ProtocolWarning, err = matchDaemon(daemonProtocol); err != nil {
+	if w, err := matchDaemon(reg.Protocol); err != nil {
 		return Registration{}, err
+	} else if warning == "" {
+		warning = w
 	}
-	go c.watchdog(time.Duration(answer.GraceMS) * time.Millisecond)
-	return answer, nil
+	return Registration{
+		Protocol:        reg.Protocol,
+		LinkSocket:      reg.LinkSocket,
+		MachineID:       status.MachineID,
+		Server:          status.Server,
+		Peers:           reg.Peers,
+		ProtocolWarning: warning,
+	}, nil
 }
 
-// K-704: a silent, still-open pipe is a disconnect too. Revocations and
-// pending authorization must not wait forever behind a stalled daemon.
-func (c *Client) watchdog(grace time.Duration) {
-	timer := time.NewTimer(grace)
-	defer timer.Stop()
-	for {
-		select {
-		case <-c.done:
-			return
-		case <-timer.C:
-			c.mu.Lock()
-			remaining := time.Until(c.lastRead.Add(grace))
-			c.mu.Unlock()
-			if remaining <= 0 {
-				c.Close()
-				return
-			}
-			timer.Reset(remaining)
-		}
-	}
-}
-
-func (c *Client) Check(ctx context.Context, headers map[string]string) (CheckResult, error) {
-	encoded, err := json.Marshal(headers)
+// StateInit persists initial placement state only when Kitshn has no stored revision yet (expectedRev: null).
+// Returns (true, nil) when initialized, (false, nil) when Kitshn already had a revision.
+func (c *Client) StateInit(ctx context.Context, blob any) (bool, error) {
+	_, err := c.Call(ctx, "state-set", map[string]any{"blob": blob, "expectedRev": nil})
 	if err != nil {
-		return CheckResult{}, errors.New("invalid identity headers")
+		if refused := (RefusedError{}); errors.As(err, &refused) && strings.Contains(refused.Reason, "is at revision") {
+			return false, nil
+		}
+		return false, err
 	}
-	hash := sha256.Sum256(encoded)
-	key := hex.EncodeToString(hash[:])
-	raw, err := c.Call(ctx, "check", map[string]any{"requests": []any{map[string]any{"key": key, "headers": headers}}})
+	return true, nil
+}
+
+// Check asks daemon v3 whether the visitor carrying headers holds level on cardID.
+func (c *Client) Check(ctx context.Context, cardID string, headers map[string]string) (CheckResult, error) {
+	raw, err := c.Call(ctx, "check", map[string]any{
+		"cardId":  cardID,
+		"headers": headers,
+		"level":   "view",
+	})
 	if err != nil {
 		return CheckResult{}, err
 	}
-	var answer struct {
-		Results []CheckResult `json:"results"`
+	var result CheckResult
+	if json.Unmarshal(raw, &result) != nil {
+		return CheckResult{}, errors.New("Kitshn returned an unreadable check result")
 	}
-	if json.Unmarshal(raw, &answer) != nil || len(answer.Results) != 1 || answer.Results[0].Key != key {
-		return CheckResult{}, errors.New("Kitshn did not return the identity check")
-	}
-	return answer.Results[0], nil
+	return result, nil
 }
 
-// InitMachine uses a distinct message type so an older daemon or Worker can
-// never mistake conditional initialization for an unconditional state change.
-func (c *Client) InitMachine(ctx context.Context, value json.RawMessage) (bool, error) {
-	raw, err := c.Call(ctx, "desired-init", map[string]any{
-		"provider": Provider, "kind": placement.Kind, "part": "machine", "value": value,
+// CardID returns the deterministic v3 card ID for this machine's proxy endpoint.
+func CardID(machineID string) string {
+	return "claude-proxy-" + machineID
+}
+
+// EndpointHostname derives the tunnel hostname for this machine from the kitshn server URL.
+func EndpointHostname(serverURL, machineID string) string {
+	parsed, err := url.Parse(serverURL)
+	if err != nil || parsed.Hostname() == "" {
+		return ""
+	}
+	parts := strings.Split(parsed.Hostname(), ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	zone := strings.Join(parts[1:], ".")
+	return fmt.Sprintf("claude-proxy-%s.%s", machineID, zone)
+}
+
+// Publish ensures this machine's claude-proxy-endpoint card exists and exposes its loopback port.
+func (c *Client) Publish(ctx context.Context, machineID, serverURL string, port int) error {
+	cardID := CardID(machineID)
+	hostname := EndpointHostname(serverURL, machineID)
+	body := map[string]any{
+		"title":  "Claude proxy",
+		"status": "online",
+	}
+	if hostname != "" {
+		body["address"] = hostname
+	}
+	_, err := c.Call(ctx, "call-op", map[string]any{
+		"op": "card.create",
+		"input": map[string]any{
+			"id":      cardID,
+			"kind":    CardKind,
+			"placeId": machineID,
+			"roomId":  "private",
+			"public":  false,
+			"body":    body,
+		},
 	})
 	if err != nil {
-		return false, err
+		// Card may already exist: update its data in place.
+		if _, setErr := c.Call(ctx, "call-op", map[string]any{
+			"op":    "card.set_data",
+			"input": map[string]any{"cardId": cardID, "body": body},
+		}); setErr != nil {
+			return setErr
+		}
 	}
-	var answer struct {
-		Initialized *bool `json:"initialized"`
+	if hostname == "" {
+		return nil
 	}
-	if json.Unmarshal(raw, &answer) != nil || answer.Initialized == nil {
-		return false, errors.New("Kitshn did not confirm conditional initialization")
-	}
-	return *answer.Initialized, nil
+	_, err = c.Call(ctx, "expose", map[string]any{
+		"exposures": []any{
+			map[string]any{
+				"kind":     "tunnel",
+				"cardId":   cardID,
+				"hostname": hostname,
+				"service":  map[string]any{"kind": "port", "port": port},
+			},
+		},
+	})
+	return err
 }
 
-func (c *Client) Publish(ctx context.Context, port int) error {
-	raw, err := c.Call(ctx, "upsert", map[string]any{"provider": Provider, "resources": []any{
-		map[string]any{"id": Resource, "kind": "claude-proxy.endpoint", "name": "Claude proxy", "status": "running", "site": map[string]int{"port": port}},
-	}})
-	if err != nil {
-		return err
-	}
-	var answer struct{ Problems []json.RawMessage }
-	if json.Unmarshal(raw, &answer) != nil || len(answer.Problems) != 0 {
-		return errors.New("Kitshn did not accept the proxy resource")
-	}
-	return nil
-}
-
-func (c *Client) Withdraw(ctx context.Context) error {
-	_, err := c.Call(ctx, "remove", map[string]any{"provider": Provider, "ids": []string{Resource}})
+// Withdraw removes the tunnel exposure and marks the endpoint card stopped.
+func (c *Client) Withdraw(ctx context.Context, machineID string) error {
+	_, err := c.Call(ctx, "expose", map[string]any{"exposures": []any{}})
+	cardID := CardID(machineID)
+	_, _ = c.Call(ctx, "call-op", map[string]any{
+		"op":    "card.set_data",
+		"input": map[string]any{"cardId": cardID, "body": map[string]any{"title": "Claude proxy", "status": "stopped"}},
+	})
 	return err
 }

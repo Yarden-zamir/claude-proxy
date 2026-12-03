@@ -47,8 +47,11 @@ type Service struct {
 	probeStop  context.CancelFunc
 	lastState  placement.State
 	lastLink   string
+	lastCardID string
 	lastParts  placement.Parts
 	machineID  string
+	serverURL  string
+	peers      []kitshn.Peer
 	configured bool
 	serveError chan error
 	listen     func(string, string) (net.Listener, error)
@@ -157,7 +160,7 @@ func (s *Service) connected(ctx context.Context) error {
 	defer client.Close()
 	defer s.access.Disconnect(client)
 	requestContext, cancel := context.WithTimeout(ctx, 10*time.Second)
-	registration, err := client.Register(requestContext, s.instance)
+	registration, err := client.Register(requestContext)
 	cancel()
 	if err != nil {
 		return err
@@ -165,10 +168,36 @@ func (s *Service) connected(ctx context.Context) error {
 	if registration.ProtocolWarning != "" {
 		s.logOnce(registration.ProtocolWarning)
 	}
-	if err := s.access.Connect(client, registration.IdentityHeaders); err != nil {
+	cardID := kitshn.CardID(registration.MachineID)
+	if err := s.access.Connect(client, cardID, kitshn.IdentityHeaders); err != nil {
 		return err
 	}
-	parts := registration.Saved.Desired[placement.Kind]
+	s.serverURL = registration.Server
+	s.peers = registration.Peers
+	parts := s.lastParts
+	// Drain an immediately pushed state event right after register before
+	// checking initial-placement.json.
+	drainTimer := time.NewTimer(25 * time.Millisecond)
+drain:
+	for {
+		select {
+		case event := <-client.Events():
+			if event.Type == "state" {
+				if decoded, ok := decodeStateBlob(event.Blob); ok {
+					parts = decoded
+					break drain
+				}
+			} else if event.Type == "reach-changed" {
+				s.peers = event.Peers
+			}
+		case <-drainTimer.C:
+			break drain
+		case <-ctx.Done():
+			drainTimer.Stop()
+			return nil
+		}
+	}
+	drainTimer.Stop()
 	// Installation may seed this machine once. Once Kitshn has any machine part,
 	// including {}, that state wins and the installer cannot overwrite it.
 	seed := filepath.Join(s.dataDir, "initial-placement.json")
@@ -177,26 +206,26 @@ func (s *Service) connected(ctx context.Context) error {
 			if _, err := placement.Parse(placement.Parts{Machine: initial}); err != nil {
 				return err
 			}
+			seeded := placement.Parts{Machine: initial}
 			requestContext, cancel := context.WithTimeout(ctx, 10*time.Second)
-			_, err = client.InitMachine(requestContext, initial)
+			initialized, err := client.StateInit(requestContext, seeded)
 			cancel()
 			if err != nil {
-				// Older daemons refuse the new message type. Keep local fallback and
-				// retry on reconnect, without overwriting state or losing this session.
-				log.Printf("Kitshn could not conditionally initialize proxy placement: %q", err.Error())
-			} else if err := os.Remove(seed); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
+				log.Printf("Kitshn could not initialize proxy placement: %q", err.Error())
+			} else {
+				if initialized {
+					parts = seeded
+				}
+				if err := os.Remove(seed); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
 			}
-			// Apply only the desired event from Kitshn, never the local seed.
 		}
 	} else if err := os.Remove(seed); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	link := ""
-	if registration.LinkSocket != nil {
-		link = *registration.LinkSocket
-	}
-	if err := s.sync(ctx, client, parts, registration.Machine.ID, link); err != nil {
+	link := registration.LinkSocket
+	if err := s.sync(ctx, client, parts, registration.MachineID, link); err != nil {
 		// Keep the authenticated session and last good placement. A bad shared
 		// value or transient report failure must not disconnect every machine.
 		log.Print("proxy placement update could not complete")
@@ -219,21 +248,50 @@ func (s *Service) connected(ctx context.Context) error {
 			switch event.Type {
 			case "grants-changed":
 				s.access.Changed(client)
-			case "sync":
-				if event.Paused {
-					s.access.Changed(client)
+			case "reach-changed":
+				s.peers = event.Peers
+				if err := s.sync(ctx, client, parts, registration.MachineID, link); err != nil {
+					log.Print("proxy reach update could not complete")
 				}
-			case "desired":
-				if event.Kind == placement.Kind {
-					if err := s.sync(ctx, client, event.State, registration.Machine.ID, link); err != nil {
-						log.Print("proxy placement update could not complete")
-					} else {
-						parts = event.State
-					}
+			case "state":
+				decoded, ok := decodeStateBlob(event.Blob)
+				if !ok {
+					log.Print("proxy state push could not be decoded")
+					continue
+				}
+				if err := s.sync(ctx, client, decoded, registration.MachineID, link); err != nil {
+					log.Print("proxy placement update could not complete")
+				} else {
+					parts = decoded
 				}
 			}
 		}
 	}
+}
+
+func decodeStateBlob(raw json.RawMessage) (placement.Parts, bool) {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return placement.Parts{}, true
+	}
+	var parts placement.Parts
+	if err := json.Unmarshal(raw, &parts); err == nil && (len(parts.Machine) > 0 || len(parts.Shared) > 0) {
+		return parts, true
+	}
+	// Accept a flat machine placement object directly in v3 per-machine plugin state.
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return placement.Parts{}, false
+	}
+	return placement.Parts{Machine: raw}, true
+}
+
+func (s *Service) peerCardID(preferredMachine string) string {
+	for _, peer := range s.peers {
+		if peer.MachineID == preferredMachine && strings.HasPrefix(peer.CardID, "claude-proxy") {
+			return peer.CardID
+		}
+	}
+	return kitshn.CardID(preferredMachine)
 }
 
 func (s *Service) logOnce(line string) {
@@ -252,9 +310,9 @@ func (s *Service) report(ctx context.Context, client *kitshn.Client) error {
 	requestContext, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if s.lastState.Enabled && s.lastState.Role == "publish" {
-		return client.Publish(requestContext, s.lastState.ListenPort)
+		return client.Publish(requestContext, s.machineID, s.serverURL, s.lastState.ListenPort)
 	}
-	return client.Withdraw(requestContext)
+	return client.Withdraw(requestContext, s.machineID)
 }
 
 func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, link string) error {
@@ -265,7 +323,11 @@ func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, l
 	if err := state.ValidateFor(machineID); err != nil {
 		return err
 	}
-	if s.configured && state == s.lastState && link == s.lastLink && machineID == s.machineID {
+	cardID := ""
+	if state.Role == "client" && link != "" {
+		cardID = s.peerCardID(state.PreferredMachine)
+	}
+	if s.configured && state == s.lastState && link == s.lastLink && cardID == s.lastCardID && machineID == s.machineID {
 		return nil
 	}
 	if !state.Enabled {
@@ -278,7 +340,7 @@ func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, l
 			}
 		}
 		s.stop()
-		s.lastState, s.lastLink, s.configured = state, link, true
+		s.lastState, s.lastLink, s.lastCardID, s.configured = state, link, cardID, true
 		s.lastParts, s.machineID = parts, machineID
 		s.remember(parts, machineID)
 		if clientErr != nil {
@@ -294,7 +356,7 @@ func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, l
 		handler, err = gateway.NewPublisher(config, filepath.Join(s.dataDir, "client-key"), s.access)
 	} else {
 		if state.Role == "client" && link != "" {
-			config.LinkSocket, config.PreferredMachine, config.ProbeIntervalSeconds = link, state.PreferredMachine, state.ProbeIntervalSeconds
+			config.LinkSocket, config.PreferredMachine, config.CardID, config.ProbeIntervalSeconds = link, state.PreferredMachine, cardID, state.ProbeIntervalSeconds
 		}
 		router, err = gateway.New(config)
 		handler = router
@@ -342,7 +404,7 @@ func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, l
 		s.probeStop = cancel
 		go router.RunProbes(probeContext)
 	}
-	s.lastState, s.lastLink, s.configured = state, link, true
+	s.lastState, s.lastLink, s.lastCardID, s.configured = state, link, cardID, true
 	s.corePort = state.ProxyPort
 	s.lastParts, s.machineID = parts, machineID
 	s.remember(parts, machineID)

@@ -53,7 +53,11 @@ func newGateway(c Config) (*Gateway, error) {
 		}
 	}
 	if c.LinkSocket != "" {
-		primary := &url.URL{Scheme: "http", Host: "link", Path: "/claude-proxy/" + c.PreferredMachine}
+		cardID := c.CardID
+		if cardID == "" {
+			cardID = "claude-proxy-" + c.PreferredMachine
+		}
+		primary := &url.URL{Scheme: "http", Host: "link", Path: "/" + cardID}
 		linkTransport := &http.Transport{
 			Proxy:             nil,
 			DisableKeepAlives: true, // Avoid transport-level retries on a reused connection.

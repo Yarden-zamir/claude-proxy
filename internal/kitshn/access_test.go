@@ -10,6 +10,8 @@ import (
 )
 
 type checkedIdentity struct {
+	CardID  string
+	Level   string
 	Headers map[string]string
 	Answer  chan map[string]any
 }
@@ -22,18 +24,18 @@ func accessDaemon(t *testing.T) (*Access, *Client, <-chan checkedIdentity) {
 		decoder, encoder := json.NewDecoder(daemon), json.NewEncoder(daemon)
 		for {
 			var request struct {
-				ID       string
-				Requests []struct {
-					Key     string
-					Headers map[string]string
-				}
+				ID      string            `json:"id"`
+				Type    string            `json:"type"`
+				CardID  string            `json:"cardId"`
+				Level   string            `json:"level"`
+				Headers map[string]string `json:"headers"`
 			}
-			if decoder.Decode(&request) != nil || len(request.Requests) != 1 {
+			if decoder.Decode(&request) != nil || request.Type != "check" {
 				return
 			}
 			answer := make(chan map[string]any, 1)
 			select {
-			case checks <- checkedIdentity{request.Requests[0].Headers, answer}:
+			case checks <- checkedIdentity{request.CardID, request.Level, request.Headers, answer}:
 			case <-c.Done():
 				return
 			}
@@ -43,14 +45,13 @@ func accessDaemon(t *testing.T) (*Access, *Client, <-chan checkedIdentity) {
 			case <-c.Done():
 				return
 			}
-			result["key"] = request.Requests[0].Key
-			if encoder.Encode(map[string]any{"id": request.ID, "type": "check", "results": []any{result}}) != nil {
+			if encoder.Encode(map[string]any{"id": request.ID, "type": "reply", "ok": true, "data": result}) != nil {
 				return
 			}
 		}
 	}()
 	a := NewAccess()
-	if err := a.Connect(c, []string{"cf-access-jwt-assertion", "cf-connecting-ip"}); err != nil {
+	if err := a.Connect(c, "claude-proxy-test", []string{"cf-access-jwt-assertion", "cf-connecting-ip"}); err != nil {
 		t.Fatal(err)
 	}
 	return a, c, checks
@@ -58,9 +59,22 @@ func accessDaemon(t *testing.T) (*Access, *Client, <-chan checkedIdentity) {
 
 func allowedIdentity() map[string]any {
 	return map[string]any{
-		"subject": map[string]string{"type": "machine"},
-		"levels":  map[string]string{"proxy": "use"},
-		"until":   time.Now().Add(time.Hour).UnixMilli(),
+		"allowed": true,
+		"visitor": map[string]any{
+			"leafId":     "leaf-1",
+			"verifier":   "place",
+			"externalId": "mac-1",
+			"passkey":    false,
+		},
+		"reason": nil,
+	}
+}
+
+func refusedIdentity(reason string) map[string]any {
+	return map[string]any{
+		"allowed": false,
+		"visitor": nil,
+		"reason":  reason,
 	}
 }
 
@@ -76,6 +90,9 @@ func authorize(t *testing.T, a *Access, checks <-chan checkedIdentity, result ma
 		finished <- answer{grant, err}
 	}()
 	check := <-checks
+	if check.CardID != "claude-proxy-test" || check.Level != "view" {
+		t.Fatalf("unexpected check target: card=%q level=%q", check.CardID, check.Level)
+	}
 	if check.Headers["cf-access-jwt-assertion"] != "synthetic-token" || len(check.Headers) != 1 {
 		t.Fatal("sent application credentials or missed advertised identity headers")
 	}
@@ -87,13 +104,13 @@ func authorize(t *testing.T, a *Access, checks <-chan checkedIdentity, result ma
 func TestIdentityPresenceDoesNotGrantProxyAccess(t *testing.T) {
 	a, _, checks := accessDaemon(t)
 	for _, result := range []map[string]any{
-		{"anonymous": true},
-		{"refused": map[string]string{"code": "no-access", "reason": "no grant"}},
-		{"subject": map[string]string{"type": "machine"}, "levels": map[string]string{"other": "use"}, "until": time.Now().Add(time.Hour).UnixMilli()},
-		{"subject": map[string]string{"type": "machine"}, "levels": map[string]string{"proxy": "use"}, "until": time.Now().Add(-time.Second).UnixMilli()},
+		refusedIdentity("anonymous"),
+		refusedIdentity("no-grant"),
+		{"allowed": true, "visitor": nil, "reason": nil},
+		{"allowed": true, "visitor": map[string]any{"leafId": "leaf-1", "verifier": "unknown", "externalId": "x", "passkey": false}, "reason": nil},
 	} {
 		if _, err := authorize(t, a, checks, result); !errors.Is(err, ErrAccessDenied) {
-			t.Fatalf("identity without a current resource grant was accepted: %v", err)
+			t.Fatalf("identity without a valid grant was accepted: %v", err)
 		}
 	}
 	if _, err := authorize(t, a, checks, allowedIdentity()); err != nil {
@@ -111,14 +128,14 @@ func TestRevocationBeforeWatchCannotBeMissedAndReconnectDoesNotResume(t *testing
 	lost := make(chan struct{})
 	go a.Watch(context.Background(), grant, func() { close(lost) })
 	check := <-checks
-	check.Answer <- map[string]any{"refused": map[string]string{"code": "no-access"}}
+	check.Answer <- refusedIdentity("no-grant")
 	<-lost
 	grant, err = authorize(t, a, checks, allowedIdentity())
 	if err != nil {
 		t.Fatal(err)
 	}
 	a.Disconnect(client)
-	if err := a.Connect(client, []string{"cf-access-jwt-assertion"}); err != nil {
+	if err := a.Connect(client, "claude-proxy-test", []string{"cf-access-jwt-assertion"}); err != nil {
 		t.Fatal(err)
 	}
 	lost = make(chan struct{})
@@ -152,11 +169,11 @@ func TestAuthorizationRetriesVersionChangesButKeepsRefusalsAndEpochsClosed(t *te
 			fresh := nextIdentityCheck(t, checks)
 			result := allowedIdentity()
 			if scenario == "refused" {
-				result = map[string]any{"refused": map[string]string{"code": "no-access"}}
+				result = refusedIdentity("no-grant")
 			}
 			if scenario == "reconnected" {
 				a.Disconnect(client)
-				if err := a.Connect(client, []string{"cf-access-jwt-assertion"}); err != nil {
+				if err := a.Connect(client, "claude-proxy-test", []string{"cf-access-jwt-assertion"}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -214,7 +231,7 @@ func TestWatchRetriesUnrelatedChangesThenCancelsARefusedRefresh(t *testing.T) {
 	// Another change must still be watched after the successful retry.
 	a.Changed(client)
 	refused := nextIdentityCheck(t, checks)
-	refused.Answer <- map[string]any{"refused": map[string]string{"code": "no-access"}}
+	refused.Answer <- refusedIdentity("no-grant")
 	select {
 	case <-lost:
 	case <-time.After(2 * time.Second):
