@@ -17,13 +17,13 @@ export default defineApps({
     plugin: { kind: "claude-proxy", config: { release: "latest" } },
   },
   // vps-11ba8f
-  // vps: {
-  //   card: "<card ID from vps-11ba8f>",
-  //   plugin: { kind: "claude-proxy", config: { release: "latest" } },
-  // },
+  vps: {
+    card: "fa9ca77e-53c2-4aa7-a6b9-84d1309c292b",
+    plugin: { kind: "claude-proxy", config: { release: "latest" } },
+  },
   // oracle-vps-08e635
-  // oraclevps: {
-  //   card: "<card ID from oracle-vps-08e635>",
-  //   plugin: { kind: "claude-proxy", config: { release: "latest" } },
-  // },
+  oraclevps: {
+    card: "257343d5-032c-4511-b360-8e7f8e037c09",
+    plugin: { kind: "claude-proxy", config: { release: "latest" } },
+  },
 });
