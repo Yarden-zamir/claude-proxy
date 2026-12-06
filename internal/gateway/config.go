@@ -126,7 +126,8 @@ func (c Config) probeInterval() time.Duration {
 	return time.Duration(c.ProbeIntervalSeconds) * time.Second
 }
 
-func readKey(path string) (string, error) {
+// ReadKey reads the private client key that callers present to the local proxy.
+func ReadKey(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", fmt.Errorf("open key file: %w", err)

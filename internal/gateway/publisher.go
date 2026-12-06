@@ -24,7 +24,7 @@ func NewPublisher(config Config, keyFile string, access publisherAccess) (*Publi
 	if config.Mode != "guard" || access == nil || !filepath.IsAbs(keyFile) {
 		return nil, errors.New("publishing needs Kitshn access and a local key file")
 	}
-	if _, err := readKey(keyFile); err != nil {
+	if _, err := ReadKey(keyFile); err != nil {
 		return nil, err
 	}
 	proxy, err := newGateway(config)
@@ -54,7 +54,7 @@ func (p *Publisher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	key, err := readKey(p.keyFile)
+	key, err := ReadKey(p.keyFile)
 	if err != nil {
 		http.Error(w, "Proxy unavailable", http.StatusServiceUnavailable)
 		return

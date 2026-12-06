@@ -8,10 +8,31 @@ import (
 	"testing"
 )
 
-func TestClientConfigurationPreservesUnrelatedSettingsAndTheOriginalBackup(t *testing.T) {
+const syntheticClientKey = "synthetic-client-key"
+
+func dataDirWithKey(t *testing.T) string {
+	t.Helper()
 	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dataDir, "client-key"), []byte(syntheticClientKey+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return dataDir
+}
+
+func readSettings(t *testing.T, path string) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	var settings map[string]any
+	if err != nil || json.Unmarshal(data, &settings) != nil {
+		t.Fatal("could not read synthetic Claude settings")
+	}
+	return settings
+}
+
+func TestClientConfigurationKeepsTheClaudeLoginAndUnrelatedSettings(t *testing.T) {
+	dataDir := dataDirWithKey(t)
 	path := filepath.Join(t.TempDir(), "settings.json")
-	original := []byte(`{"env":{"OTHER_SETTING":"kept"},"permissions":{"defaultMode":"acceptEdits"}}`)
+	original := []byte(`{"apiKeyHelper":"old helper","env":{"OTHER_SETTING":"kept","ANTHROPIC_CUSTOM_HEADERS":"x-tenant: kept\nX-Api-Key: stale"},"permissions":{"defaultMode":"acceptEdits"}}`)
 	if err := os.WriteFile(path, original, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -20,13 +41,19 @@ func TestClientConfigurationPreservesUnrelatedSettingsAndTheOriginalBackup(t *te
 			t.Fatal(err)
 		}
 	}
-	data, _ := os.ReadFile(path)
-	var settings struct {
-		Env         map[string]string
-		Permissions map[string]string
+	settings := readSettings(t, path)
+	env := settings["env"].(map[string]any)
+	if _, exists := settings["apiKeyHelper"]; exists {
+		t.Fatal("an apiKeyHelper still replaces the claude.ai login")
 	}
-	if json.Unmarshal(data, &settings) != nil || settings.Env["OTHER_SETTING"] != "kept" || settings.Env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:8318" || settings.Permissions["defaultMode"] != "acceptEdits" {
+	if env["ANTHROPIC_CUSTOM_HEADERS"] != "x-tenant: kept\nx-api-key: "+syntheticClientKey {
+		t.Fatalf("custom headers lost a user line or kept a stale key: %q", env["ANTHROPIC_CUSTOM_HEADERS"])
+	}
+	if env["OTHER_SETTING"] != "kept" || env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:8318" || settings["permissions"].(map[string]any)["defaultMode"] != "acceptEdits" {
 		t.Fatal("proxy setup overwrote unrelated user settings")
+	}
+	if info, err := os.Stat(path); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
+		t.Fatal("settings that hold the client key are readable by other users")
 	}
 	backup, _ := os.ReadFile(filepath.Join(dataDir, "claude-settings.before-provider.json"))
 	if string(backup) != string(original) {
@@ -34,11 +61,21 @@ func TestClientConfigurationPreservesUnrelatedSettingsAndTheOriginalBackup(t *te
 	}
 }
 
+func TestClientConfigurationRefusesAMissingKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := configureClient(path, t.TempDir(), "http://127.0.0.1:8317"); err == nil {
+		t.Fatal("configured Claude without a client key")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("a failed configuration wrote Claude settings")
+	}
+}
+
 func TestClientConfigurationPreservesAnExistingSettingsSymlink(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("creating symlinks requires extra Windows privileges")
 	}
-	dir, dataDir := t.TempDir(), t.TempDir()
+	dir, dataDir := t.TempDir(), dataDirWithKey(t)
 	target, link := filepath.Join(dir, "real-settings.json"), filepath.Join(dir, "settings.json")
 	if err := os.WriteFile(target, []byte(`{"env":{"OTHER":"kept"}}`), 0600); err != nil {
 		t.Fatal(err)
@@ -52,55 +89,54 @@ func TestClientConfigurationPreservesAnExistingSettingsSymlink(t *testing.T) {
 	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
 		t.Fatal("configuration replaced the user's settings symlink")
 	}
-	data, err := os.ReadFile(target)
-	var settings struct{ Env map[string]string }
-	if err != nil || json.Unmarshal(data, &settings) != nil || settings.Env["OTHER"] != "kept" || settings.Env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:8317" {
+	env := readSettings(t, target)["env"].(map[string]any)
+	if env["OTHER"] != "kept" || env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:8317" {
 		t.Fatal("configuration did not update the symlink target safely")
 	}
 }
 
-func TestRestoreClientChangesOnlyTheTwoOwnedKeys(t *testing.T) {
+func TestRestoreClientChangesOnlyTheOwnedSettings(t *testing.T) {
 	for _, hadSettings := range []bool{false, true} {
-		dataDir := t.TempDir()
+		dataDir := dataDirWithKey(t)
 		path := filepath.Join(t.TempDir(), "settings.json")
 		if hadSettings {
-			if err := os.WriteFile(path, []byte(`{"apiKeyHelper":"original helper","env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:19000","EXISTING":"old"},"theme":"old"}`), 0600); err != nil {
+			if err := os.WriteFile(path, []byte(`{"apiKeyHelper":"original helper","env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:19000","ANTHROPIC_CUSTOM_HEADERS":"x-api-key: original","EXISTING":"old"},"theme":"old"}`), 0600); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if err := configureClient(path, dataDir, "http://127.0.0.1:8317"); err != nil {
 			t.Fatal(err)
 		}
-		data, _ := os.ReadFile(path)
-		var settings map[string]any
-		if err := json.Unmarshal(data, &settings); err != nil {
-			t.Fatal(err)
-		}
+		settings := readSettings(t, path)
 		settings["theme"] = "changed later"
-		settings["env"].(map[string]any)["EXISTING"] = "changed later"
+		env := settings["env"].(map[string]any)
+		env["EXISTING"] = "changed later"
+		env["ANTHROPIC_CUSTOM_HEADERS"] = env["ANTHROPIC_CUSTOM_HEADERS"].(string) + "\nx-tenant: added later"
 		if err := writeClientSettings(path, settings); err != nil {
 			t.Fatal(err)
 		}
 		if err := RestoreClient(path, dataDir); err != nil {
 			t.Fatal(err)
 		}
-		data, _ = os.ReadFile(path)
-		settings = nil
-		if err := json.Unmarshal(data, &settings); err != nil {
-			t.Fatal(err)
-		}
-		env := settings["env"].(map[string]any)
+		settings = readSettings(t, path)
+		env = settings["env"].(map[string]any)
 		if settings["theme"] != "changed later" || env["EXISTING"] != "changed later" {
 			t.Fatal("rollback overwrote later unrelated preferences")
 		}
 		if hadSettings {
-			if settings["apiKeyHelper"] != "original helper" || env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:19000" {
+			if settings["apiKeyHelper"] != "original helper" || env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:19000" || env["ANTHROPIC_CUSTOM_HEADERS"] != "x-tenant: added later\nx-api-key: original" {
 				t.Fatal("rollback lost original proxy-owned settings")
 			}
-		} else if _, exists := settings["apiKeyHelper"]; exists {
-			t.Fatal("rollback kept the provider helper")
-		} else if _, exists := env["ANTHROPIC_BASE_URL"]; exists {
+			continue
+		}
+		if _, exists := settings["apiKeyHelper"]; exists {
+			t.Fatal("rollback added a helper")
+		}
+		if _, exists := env["ANTHROPIC_BASE_URL"]; exists {
 			t.Fatal("rollback kept the provider URL")
+		}
+		if env["ANTHROPIC_CUSTOM_HEADERS"] != "x-tenant: added later" {
+			t.Fatal("rollback kept the provider key or lost a later header")
 		}
 	}
 }

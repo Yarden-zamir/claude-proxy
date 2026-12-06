@@ -93,12 +93,32 @@ func TestRouterNormalizesAuthenticatedHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "http://localhost/v1/models", nil)
-	req.Header.Set("Authorization", "Bearer "+syntheticKey)
-	w := httptest.NewRecorder()
-	g.ServeHTTP(w, req)
-	if w.Code != http.StatusNoContent {
-		t.Fatalf("valid bearer was refused: %d", w.Code)
+	const login = "Bearer synthetic-claude-ai-login"
+	cases := []struct {
+		name          string
+		authorization string
+		keys          []string
+		want          int
+	}{
+		{"key as bearer", "Bearer " + syntheticKey, nil, http.StatusNoContent},
+		{"key beside a claude.ai login", login, []string{syntheticKey}, http.StatusNoContent},
+		{"claude.ai login without key", login, nil, http.StatusUnauthorized},
+		{"wrong key beside the key as bearer", "Bearer " + syntheticKey, []string{"synthetic-wrong-key"}, http.StatusUnauthorized},
+		{"duplicate keys", "", []string{syntheticKey, "synthetic-wrong-key"}, http.StatusUnauthorized},
+	}
+	for _, c := range cases {
+		req := httptest.NewRequest(http.MethodGet, "http://localhost/v1/models", nil)
+		if c.authorization != "" {
+			req.Header.Set("Authorization", c.authorization)
+		}
+		for _, key := range c.keys {
+			req.Header.Add("X-Api-Key", key)
+		}
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		if w.Code != c.want {
+			t.Fatalf("%s: got %d, want %d", c.name, w.Code, c.want)
+		}
 	}
 }
 

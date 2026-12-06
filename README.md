@@ -36,11 +36,11 @@ machine-specific entries to the recipe. Desired state contains no secrets and gr
   card. Deploys reach the machine through this card.
 - **Publisher:** local Claude clients call its CLIProxyAPI directly. A separate loopback guard exposes the permitted
   Anthropic paths through the machine's card.
-- **Client:** local Claude clients authenticate to the loopback gateway using this machine's key. After a successful
-  `/v1/models` probe, it prefers `http://link/<cardId>/…` (the `cardId` of the preferred machine's
-  `claude-proxy-endpoint` peer from `peers`/`reach-changed`, else `claude-proxy-<preferred-machine>`) through Kitshn's
-  `link.sock`. It strips the local application key
-  before sending the request to the link. When the link is unavailable, it uses the local core.
+- **Client:** local Claude clients authenticate to the loopback gateway using this machine's key in `x-api-key`. The
+  gateway ignores and removes the caller's own claude.ai login in `Authorization`. After a successful `/v1/models`
+  probe, it prefers `http://link/<cardId>/…` (the `cardId` of the preferred machine's `claude-proxy-endpoint` peer from
+  `peers`/`reach-changed`, else `claude-proxy-<preferred-machine>`) through Kitshn's `link.sock`. It strips the local
+  application key before sending the request to the link. When the link is unavailable, it uses the local core.
 - **Local:** the gateway uses only its local core.
 
 The gateway connects directly to the kitshn v3 daemon over `plugins.sock` (or `KITSHN_PLUGINS_SOCKET`). Registration
@@ -117,12 +117,16 @@ reports that change. On Linux it refuses installation unless `loginctl` already 
 changes linger authorization. Versioned gateway executables permit
 Windows updates while the old executable runs. Old binaries and private backups remain available for rollback.
 
-The provider updates only user-level Claude `apiKeyHelper` and `env.ANTHROPIC_BASE_URL`, preserving other preferences
-and settings symlinks. It keeps the original in `claude-settings.before-provider.json`, outside the repository.
+The provider owns only these user-level Claude settings: `env.ANTHROPIC_BASE_URL`, the `x-api-key` line of
+`env.ANTHROPIC_CUSTOM_HEADERS`, and the absence of `apiKeyHelper`. It keeps other preferences, other header lines and
+settings symlinks. Claude Code keeps its claude.ai login, so claude.ai connectors still load. An `apiKeyHelper`,
+`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` replaces that login and turns the connectors off. The settings file holds
+a copy of the client key, so do not commit it to a dotfiles repository. The provider keeps the original settings in
+`claude-settings.before-provider.json`, outside the repository.
 Project settings can override the user-level values. T3 services and settings are not restarted or edited.
 
 `-uninstall -data-dir /absolute/path/to/private-proxy-data` removes the gateway service, restores its first service
-backup when present, and restores only the two owned Claude keys from the first settings backup. Later unrelated
+backup when present, and restores only the owned Claude settings from the first settings backup. Later unrelated
 preferences survive. The core keeps running; local accounts, keys, backups and versioned executables remain.
 
 The local proxy is a dependency of new Claude turns. If it stops, turns fail until the supervisor restores it.
@@ -180,6 +184,8 @@ T3 Code's existing CLIProxyAPI Usage source reads the local management API and d
 provider limit. Keep management local, use T3's supported settings action or `t3_usage_source_add`, and let its secret
 store hold the management key. Do not write T3's userdata files by hand. The publishing guard never exposes management.
 
-When rotating a local client key, add the new core key first, update its private `client-key`, and keep the old core
-key until Claude's helper cache has expired and old callers have drained. The gateway reads the current file on each
-request; no gateway restart is needed for a key rotation.
+When rotating a local client key, add the new core key first, update its private `client-key`, and restart the
+gateway service so that it writes the new key into the Claude settings. On `publish` and disabled machines (where
+Claude calls the core directly), keeping the old core key lets running Claude sessions drain until they restart. On
+`local` and `client` machines, the gateway checks only the current `client-key` file on each request, so running
+sessions get `401` until they restart and new sessions need the gateway restarted to pick up the updated settings.
