@@ -1,4 +1,4 @@
-import { defineApps } from "kitshn";
+import { defineApps, plugin } from "kitshn";
 
 // One app per machine; an app key is lowercase letters and digits only. `card` is that machine's claude-proxy card
 // (kind `claude-proxy-endpoint`): the gateway creates it on its first connect, whatever its role, and keeps its ID in
@@ -11,16 +11,7 @@ import { defineApps } from "kitshn";
 // To add a machine (Linux, Windows or macOS): install this gateway there once with `-install`, then add its card ID
 // from `<data dir>/kitshn-card-id`. The other machines are listed below as soon as their card IDs are known.
 export default defineApps({
-  mac: {
-    card: "8be8e13b-212b-4549-824c-1666087fd4d4",
-    plugin: { kind: "claude-proxy", config: { release: "latest" } },
-  },
-  vps: {
-    card: "fa9ca77e-53c2-4aa7-a6b9-84d1309c292b",
-    plugin: { kind: "claude-proxy", config: { release: "latest" } },
-  },
-  oraclevps: {
-    card: "257343d5-032c-4511-b360-8e7f8e037c09",
-    plugin: { kind: "claude-proxy", config: { release: "latest" } },
-  },
+  mac: plugin("claude-proxy", { release: "latest" }, { card: "8be8e13b-212b-4549-824c-1666087fd4d4" }),
+  vps: plugin("claude-proxy", { release: "latest" }, { card: "fa9ca77e-53c2-4aa7-a6b9-84d1309c292b" }),
+  oraclevps: plugin("claude-proxy", { release: "latest" }, { card: "257343d5-032c-4511-b360-8e7f8e037c09" }),
 });

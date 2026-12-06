@@ -1,7 +1,7 @@
 name: release and deploy
 
 # Each push to main: test, build the gateway for every platform, publish the GitHub Release v-<sha12> as the latest
-# release, then deploy it with kitshn. kitshn calls claude-proxy.deploy on each card of kitshn.config.ts, and that
+# release, then deploy it with kitshn. kitshn calls claude-proxy.deploy on each card of kitshn.recipe.ts, and that
 # machine's gateway installs the latest release and restarts.
 on:
   push:
