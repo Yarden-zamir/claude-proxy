@@ -52,7 +52,7 @@ func TestRepliesStayWithTheirCallsAndEventsDoNotBlockChecks(t *testing.T) {
 	firstID := read()
 	second := call(context.Background(), "second")
 	secondID := read()
-	send(map[string]any{"type": "future-protocol-3-event", "extra": true})
+	send(map[string]any{"type": "future-protocol-4-event", "extra": true})
 	send(map[string]any{"type": "grants-changed", "cardIds": []string{"first"}})
 	if event := <-c.Events(); event.Type != "grants-changed" {
 		t.Fatalf("lost revocation or forwarded unknown event: %+v", event)
@@ -126,7 +126,7 @@ func TestRegisterAndProtocolMatching(t *testing.T) {
 			}
 			_ = encoder.Encode(map[string]any{
 				"type": "reply", "id": req.ID, "ok": true,
-				"data": map[string]any{"protocol": "3.0.0", "machineId": "mac-1", "server": "https://kit.example.com"},
+				"data": map[string]any{"protocol": "4.0.0", "machineId": "mac-1", "server": "https://kit.example.com"},
 			})
 			if err := decoder.Decode(&req); err != nil || req.Type != "register" {
 				t.Errorf("expected register request, got %+v (%v)", req, err)
@@ -135,7 +135,7 @@ func TestRegisterAndProtocolMatching(t *testing.T) {
 			_ = encoder.Encode(map[string]any{
 				"type": "reply", "id": req.ID, "ok": true,
 				"data": map[string]any{
-					"protocol":   "3.0.0",
+					"protocol":   "4.0.0",
 					"linkSocket": "/tmp/link.sock",
 					"peers":      []map[string]any{{"cardId": "claude-proxy-vps", "machineId": "vps", "address": "claude-proxy-vps.example.com"}},
 				},
@@ -151,7 +151,7 @@ func TestRegisterAndProtocolMatching(t *testing.T) {
 		}
 	})
 
-	t.Run("major 2 daemon is refused", func(t *testing.T) {
+	t.Run("major 3 daemon is refused", func(t *testing.T) {
 		c, daemon := pipeClient(t)
 		decoder, encoder := json.NewDecoder(daemon), json.NewEncoder(daemon)
 		go func() {
@@ -159,7 +159,7 @@ func TestRegisterAndProtocolMatching(t *testing.T) {
 			if decoder.Decode(&req) == nil {
 				_ = encoder.Encode(map[string]any{
 					"type": "reply", "id": req.ID, "ok": true,
-					"data": map[string]any{"protocol": "2.3.0", "machineId": "mac-1", "server": "https://kit.example.com"},
+					"data": map[string]any{"protocol": "3.1.0", "machineId": "mac-1", "server": "https://kit.example.com"},
 				})
 			}
 		}()
