@@ -1,4 +1,4 @@
-// Package kitshn speaks kitshn v3 (protocol 3.0.0) directly over the daemon's
+// Package kitshn speaks kitshn v3 (protocol 4.0.0) directly over the daemon's
 // local plugins.sock (newline-delimited JSON).
 package kitshn
 

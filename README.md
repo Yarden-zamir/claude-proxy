@@ -46,7 +46,7 @@ supplies the current link socket or Windows pipe and the peer reach list. Every 
 UID or Windows SID. Unix UID discovery follows Kitshn's `KITSHN_DAEMON_UID`, protected shared/runtime folder, and
 own-user precedence.
 
-Registration names kitshn protocol `3.0.0` (`Protocol` in `internal/kitshn/protocol.go`). The running daemon's
+Registration names kitshn protocol `4.0.0` (`Protocol` in `internal/kitshn/protocol.go`). The running daemon's
 answer decides: another minor logs one warning and continues, another major refuses and retries at the normal reconnect
 cadence. Update `Protocol` when a kitshn release changes the daemon protocol.
 

@@ -7,7 +7,7 @@ import (
 )
 
 // Protocol is the V3_PROTOCOL of kitshn daemon v3 (packages/daemon/src/v3/protocol.ts).
-const Protocol = "3.0.0"
+const Protocol = "4.0.0"
 
 const updateProvider = "install a claude-proxy release that speaks kitshn protocol " + Protocol
 const updateKitshn = "upgrade the kitshn daemon to v3"
