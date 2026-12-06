@@ -25,6 +25,10 @@ type pluginEvent struct {
 	Blob      json.RawMessage
 	Exposures int
 	CardID    string
+	ID        string
+	OK        bool
+	Data      json.RawMessage
+	Error     string
 }
 
 // fakeCardID is the generated ID that the fake daemon gives the card that card.create makes.
@@ -35,6 +39,8 @@ type fakeDaemonConfig struct {
 	recoveryState   json.RawMessage
 	initRace        json.RawMessage
 	initUnsupported bool
+	// op is sent once as an `op` frame after the first expose, with the card ID that card.create gave.
+	op map[string]any
 }
 
 func startFakeDaemon(t *testing.T, cfg fakeDaemonConfig) (string, <-chan pluginEvent) {
@@ -57,7 +63,7 @@ func startFakeDaemon(t *testing.T, cfg fakeDaemonConfig) (string, <-chan pluginE
 func serveFakePluginConn(conn net.Conn, cfg fakeDaemonConfig, events chan<- pluginEvent) {
 	defer conn.Close()
 	decoder, encoder := json.NewDecoder(conn), json.NewEncoder(conn)
-	sentRecovery := false
+	sentRecovery, sentOp := false, false
 	for {
 		var request struct {
 			ID        string          `json:"id"`
@@ -69,6 +75,9 @@ func serveFakePluginConn(conn net.Conn, cfg fakeDaemonConfig, events chan<- plug
 			} `json:"exposures"`
 			Headers map[string]string `json:"headers"`
 			CardID  string            `json:"cardId"`
+			OK      bool              `json:"ok"`
+			Data    json.RawMessage   `json:"data"`
+			Error   string            `json:"error"`
 		}
 		if err := decoder.Decode(&request); err != nil {
 			return
@@ -79,6 +88,10 @@ func serveFakePluginConn(conn net.Conn, cfg fakeDaemonConfig, events chan<- plug
 			Blob:      request.Blob,
 			Exposures: len(request.Exposures),
 			CardID:    request.CardID,
+			ID:        request.ID,
+			OK:        request.OK,
+			Data:      request.Data,
+			Error:     request.Error,
 		}
 		if len(request.Exposures) > 0 {
 			event.CardID = request.Exposures[0].CardID
@@ -171,6 +184,14 @@ func serveFakePluginConn(conn net.Conn, cfg fakeDaemonConfig, events chan<- plug
 				"ok":   true,
 				"data": nil,
 			})
+			if !sentOp && cfg.op != nil {
+				sentOp = true
+				frame := map[string]any{"type": "op", "id": "d1", "cardId": fakeCardID}
+				for key, value := range cfg.op {
+					frame[key] = value
+				}
+				_ = encoder.Encode(frame)
+			}
 			if !sentRecovery && len(cfg.recoveryState) > 0 {
 				sentRecovery = true
 				_ = encoder.Encode(map[string]any{

@@ -30,10 +30,12 @@ machine-specific entries to the recipe. Desired state contains no secrets and gr
 
 ## Routing and access
 
+- **Every machine** keeps one Kitshn card of the kind `claude-proxy-endpoint`, whatever its role. Its `status` is
+  `online` while it publishes, else its role, or `stopped` when disabled. Kitshn generates the card ID on the first
+  connect. The gateway keeps it in `<dataDir>/kitshn-card-id` and creates a new card only when Kitshn no longer has that
+  card. Deploys reach the machine through this card.
 - **Publisher:** local Claude clients call its CLIProxyAPI directly. A separate loopback guard exposes the permitted
-  Anthropic paths through this machine's Kitshn card of the kind `claude-proxy-endpoint`. Kitshn generates the card ID
-  on the first publish. The gateway keeps it in `<dataDir>/kitshn-card-id` and creates a new card only when Kitshn no
-  longer has that card.
+  Anthropic paths through the machine's card.
 - **Client:** local Claude clients authenticate to the loopback gateway using this machine's key. After a successful
   `/v1/models` probe, it prefers `http://link/<cardId>/…` (the `cardId` of the preferred machine's
   `claude-proxy-endpoint` peer from `peers`/`reach-changed`, else `claude-proxy-<preferred-machine>`) through Kitshn's
@@ -82,7 +84,8 @@ go build -o bin/proxy-gateway ./cmd/proxy-gateway
 `scripts/build-artifact.sh <target> <new-output-dir>` builds the gateway, copies its recipe and extracts the pinned
 CLIProxyAPI release after checking its archive against the committed SHA-256 digest. Targets are `darwin-arm64`,
 `linux-amd64`, `linux-arm64` and `windows-amd64`. The manual artifact workflow builds these bundles without deploying
-them. `CLIPROXY_ARCHIVE_DIR` can supply an already downloaded archive; its checksum is still verified.
+them. `CLIPROXY_ARCHIVE_DIR` can supply an already downloaded archive; its checksum is still verified. Gateway updates
+after installation come from [automatic deploys](#automatic-deploys).
 
 The installer adopts an existing local pool. Before installing, prepare this user's data directory with:
 
@@ -128,6 +131,44 @@ Disabling placement stops the gateway and points Claude at its independently sup
 For an explicitly configured local-only router, `-config /absolute/path/to/router.json` remains available. See
 [`examples/standalone-local.example.json`](examples/standalone-local.example.json). Provider mode is the supported path
 for publishing and automatic link discovery.
+
+## Automatic deploys
+
+Each push to `main` runs [`deploy.yml`](.github/workflows/deploy.yml): tests, a gateway build for `darwin-arm64`,
+`linux-amd64`, `linux-arm64` and `windows-amd64`, and the GitHub Release `v-<sha12>` with `SHA256SUMS.txt`, marked as
+the latest. Then the kitshn deploy workflow calls `claude-proxy.deploy` on each card in
+[`kitshn.config.ts`](kitshn.config.ts).
+
+On each machine, the gateway:
+
+1. checks that the card is its own and that it runs from `<dataDir>/bin`, where its service starts it;
+2. reads the release from `api.github.com/repos/Yarden-zamir/claude-proxy/releases` only (using `env.RELEASE_TOKEN` if
+   set for private forks), and refuses any other asset address or a redirect away from GitHub;
+3. checks the binary of its platform against `SHA256SUMS.txt`. When the running binary already matches, it stops here;
+4. runs the new binary with `-version`, so a binary that cannot start here is never installed;
+5. renames the running binary to `<name>.previous` and puts the new one at its path;
+6. writes `placement`, when the config sets one. If kitshn refuses it, the previous binary goes back;
+7. answers kitshn, then exits with code 75. launchd, systemd (`Restart=on-failure`) or Task Scheduler (restart on
+   failure, and the 5-minute watchdog) starts the new binary. On Windows the restart can take 1 to 5 minutes.
+
+The whole deploy has 8 minutes, so it ends before kitshn's 10-minute op timeout. Any failed check leaves the machine as
+it was. To roll back, set `release` to an older `v-<sha12>` tag in `kitshn.config.ts`, or move `<name>.previous` back by
+hand. A restart ends open streams through the gateway: publishing streams on a `publish` machine, and local Claude
+streams on a `client` or `local` machine. Their callers retry.
+The deploy never touches CLIProxyAPI: the core stays under its own service and keeps its streams.
+
+Setup, once:
+
+- If you run a private fork, set the GitHub secret `KITSHN_RELEASE_TOKEN` to a fine-grained token with read-only
+  Contents access to that repository. Public releases need no token.
+- Install a build with `claude-proxy.deploy` on each machine with `-install`. An older gateway registers no op, so
+  kitshn cannot reach it.
+- Add each machine's card ID from `<dataDir>/kitshn-card-id` to `kitshn.config.ts`, and give this repository `control`
+  on those cards. The first deploy asks the owner if it has no grant yet.
+
+Optional `placement` in an app's `config` (the machine fields above) replaces that machine's placement in Kitshn on each
+deploy. Without it, the placement in Kitshn stays as it is. Shared settings such as `probeIntervalSeconds` stay in
+Kitshn.
 
 ## Accounts and usage
 

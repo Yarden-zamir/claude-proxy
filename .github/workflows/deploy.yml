@@ -1,0 +1,98 @@
+name: release and deploy
+
+# Each push to main: test, build the gateway for every platform, publish the GitHub Release v-<sha12> as the latest
+# release, then deploy it with kitshn. kitshn calls claude-proxy.deploy on each card of kitshn.config.ts, and that
+# machine's gateway installs the latest release and restarts.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One release and deploy at a time, so "latest" is the newest commit when each machine installs it.
+concurrency:
+  group: release-and-deploy
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [darwin-arm64, linux-amd64, linux-arm64, windows-amd64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+      # The asset name is deploy.AssetName: proxy-gateway-<os>-<arch>, with .exe on Windows.
+      - env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          goos=${TARGET%-*}
+          goarch=${TARGET#*-}
+          suffix=
+          [ "$goos" = windows ] && suffix=.exe
+          mkdir -p dist
+          GOOS=$goos GOARCH=$goarch CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+            -o "dist/proxy-gateway-$TARGET$suffix" ./cmd/proxy-gateway
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proxy-gateway-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: proxy-gateway-*
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          tag="v-${SHA:0:12}"
+          cd dist
+          set -- proxy-gateway-*
+          [ "$#" = 4 ] || { echo "expected 4 gateway binaries, got: $*"; exit 1; }
+          sha256sum proxy-gateway-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          # A rerun of the same commit keeps its release and only makes it the latest again.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --latest
+          else
+            gh release create "$tag" --target "$SHA" --title "$tag" --latest \
+              --notes "Gateway build of $SHA. Installed by claude-proxy.deploy." proxy-gateway-* SHA256SUMS.txt
+          fi
+
+  deploy:
+    needs: release
+    permissions:
+      contents: read
+      id-token: write
+    uses: Yarden-zamir/kitshn/.github/workflows/kitshn-deploy.yml@main
+    # Optional: forwards KITSHN_RELEASE_TOKEN as env.RELEASE_TOKEN if running a private fork.
+    secrets: inherit

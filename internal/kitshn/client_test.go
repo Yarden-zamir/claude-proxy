@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -141,7 +142,7 @@ func TestRegisterAndProtocolMatching(t *testing.T) {
 				},
 			})
 		}()
-		reg, err := c.Register(context.Background())
+		reg, err := c.Register(context.Background(), nil)
 		<-done
 		if err != nil {
 			t.Fatalf("Register failed: %v", err)
@@ -163,7 +164,7 @@ func TestRegisterAndProtocolMatching(t *testing.T) {
 				})
 			}
 		}()
-		_, err := c.Register(context.Background())
+		_, err := c.Register(context.Background(), nil)
 		var refused RefusedError
 		if !errors.As(err, &refused) || !strings.Contains(refused.Reason, "major versions differ") {
 			t.Fatalf("expected major mismatch RefusedError, got %v", err)
@@ -247,7 +248,8 @@ func fakeCards(t *testing.T, daemon net.Conn, cards map[string]bool) <-chan opRe
 
 // publish runs the publish steps of the service: EnsureCard, then Expose with the returned card ID.
 func publish(c *Client, cardID string) (string, error) {
-	cardID, err := c.EnsureCard(context.Background(), cardID, "mac-1", "https://kit.example.com")
+	body := EndpointBody("online", EndpointHostname("https://kit.example.com", "mac-1"))
+	cardID, err := c.EnsureCard(context.Background(), cardID, "mac-1", body)
 	if err != nil {
 		return cardID, err
 	}
@@ -289,30 +291,125 @@ func TestPublishCreatesOneCardAndExposesItsGeneratedID(t *testing.T) {
 		t.Fatalf("second publish created another card or exposed another ID: %+v", expose)
 	}
 
-	if err := c.Withdraw(context.Background(), created); err != nil {
+	if err := c.Withdraw(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if expose := <-requests; expose.Type != "expose" || len(expose.Exposures) != 0 {
 		t.Fatalf("withdraw kept an exposure: %+v", expose)
-	}
-	stopped := <-requests
-	data, _ := stopped.Input["data"].(map[string]any)
-	if stopped.Op != "card.set_data" || stopped.Input["cardId"] != created || data["status"] != "stopped" {
-		t.Fatalf("withdraw did not mark the card stopped: %+v", stopped)
 	}
 }
 
 func TestPublishCreatesANewCardWhenTheOwnerDeletedTheOldOne(t *testing.T) {
 	c, daemon := pipeClient(t)
 	requests := fakeCards(t, daemon, map[string]bool{})
-	cardID, err := c.EnsureCard(context.Background(), "deleted-card", "mac-1", "https://kit.example.com")
+	cardID, err := c.EnsureCard(context.Background(), "deleted-card", "mac-1", EndpointBody("client", ""))
 	if err != nil || cardID != "8be8e13b-0000-4000-8000-000000000001" {
 		t.Fatalf("publish: card %q, error %v", cardID, err)
 	}
 	if first, second := <-requests, <-requests; first.Op != "card.set_data" || second.Op != "card.create" {
 		t.Fatalf("expected set_data then create, got %s then %s", first.Op, second.Op)
 	}
-	if err := c.Withdraw(context.Background(), "deleted-card"); err != nil {
-		t.Fatalf("withdraw of a deleted card failed: %v", err)
+}
+
+func TestOpFramesReachOpsAndRepliesAreResultFrames(t *testing.T) {
+	c, daemon := pipeClient(t)
+	decoder, encoder := json.NewDecoder(daemon), json.NewEncoder(daemon)
+	go func() {
+		_ = encoder.Encode(map[string]any{
+			"type": "op", "id": "d1", "op": "claude-proxy.deploy", "cardId": "card-1",
+			"caller": map[string]any{"leafId": "repo-1", "verifier": "repo", "externalId": "owner/repo"},
+			"input":  map[string]any{"cardId": "card-1"},
+		})
+	}()
+	var op Op
+	select {
+	case op = <-c.Ops():
+	case <-time.After(2 * time.Second):
+		t.Fatal("op frame never reached Ops")
+	}
+	if op.ID != "d1" || op.Op != "claude-proxy.deploy" || op.CardID == nil || *op.CardID != "card-1" || op.Caller.Verifier != "repo" || !strings.Contains(string(op.Input), "card-1") {
+		t.Fatalf("op decoded wrongly: %+v", op)
+	}
+	type result struct {
+		Type, ID, Error string
+		OK              bool
+		Data            json.RawMessage
+	}
+	read := func() result {
+		var got result
+		if err := decoder.Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	// net.Pipe has no buffer: Reply returns only after the daemon side has read the frame.
+	replied := make(chan error, 1)
+	go func() { replied <- c.Reply(context.Background(), op.ID, map[string]any{"changed": true}, nil) }()
+	select {
+	case <-replied:
+		t.Fatal("Reply returned before its frame was written")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if got := read(); got.Type != "result" || got.ID != "d1" || !got.OK || string(got.Data) != `{"changed":true}` {
+		t.Fatalf("ok result frame: %+v", got)
+	}
+	if err := <-replied; err != nil {
+		t.Fatal(err)
+	}
+	go func() { replied <- c.Reply(context.Background(), "d2", nil, errors.New("synthetic failure")) }()
+	if got := read(); got.Type != "result" || got.ID != "d2" || got.OK || got.Error != "synthetic failure" || got.Data != nil {
+		t.Fatalf("failed result frame: %+v", got)
+	}
+	if err := <-replied; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpsBeyondTheQueueAreAnsweredBusy(t *testing.T) {
+	c, daemon := pipeClient(t)
+	decoder, encoder := json.NewDecoder(daemon), json.NewEncoder(daemon)
+	go func() {
+		for i := 0; i < cap(c.ops)+1; i++ {
+			_ = encoder.Encode(map[string]any{"type": "op", "id": "d" + strconv.Itoa(i), "op": "claude-proxy.deploy", "cardId": nil, "caller": map[string]any{}, "input": nil})
+		}
+	}()
+	var got struct {
+		Type, ID, Error string
+		OK              bool
+	}
+	if err := decoder.Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Type != "result" || got.OK || got.ID != "d"+strconv.Itoa(cap(c.ops)) || !strings.Contains(got.Error, "busy") {
+		t.Fatalf("overflowing op was not answered busy: %+v", got)
+	}
+	select {
+	case <-c.Done():
+		t.Fatal("a full op queue disconnected the plugin")
+	default:
+	}
+}
+
+func TestRegisterSendsTheOpSpecs(t *testing.T) {
+	c, daemon := pipeClient(t)
+	decoder, encoder := json.NewDecoder(daemon), json.NewEncoder(daemon)
+	go func() {
+		var req struct {
+			ID   string          `json:"id"`
+			Type string          `json:"type"`
+			Ops  json.RawMessage `json:"ops"`
+		}
+		_ = decoder.Decode(&req)
+		_ = encoder.Encode(map[string]any{"type": "reply", "id": req.ID, "ok": true, "data": map[string]any{"protocol": Protocol, "machineId": "mac-1"}})
+		_ = decoder.Decode(&req)
+		want := `[{"name":"claude-proxy.deploy","mode":"call","level":"control","ask":{"text":"t","secret":["env"]}}]`
+		if string(req.Ops) != want {
+			t.Errorf("register sent ops %s, want %s", req.Ops, want)
+		}
+		_ = encoder.Encode(map[string]any{"type": "reply", "id": req.ID, "ok": true, "data": map[string]any{"protocol": Protocol}})
+	}()
+	ops := []OpSpec{{Name: "claude-proxy.deploy", Mode: "call", Level: "control", Ask: &OpAsk{Text: "t", Secret: []string{"env"}}}}
+	if _, err := c.Register(context.Background(), ops); err != nil {
+		t.Fatal(err)
 	}
 }

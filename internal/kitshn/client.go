@@ -68,9 +68,41 @@ type CheckResult struct {
 	Reason  *string  `json:"reason"`
 }
 
+// OpSpec is one op that the plugin registers (OpSpec in daemon v3 protocol.ts).
+type OpSpec struct {
+	Name  string `json:"name"`
+	Mode  string `json:"mode"`
+	Level string `json:"level"`
+	Ask   *OpAsk `json:"ask,omitempty"`
+}
+
+// OpAsk is the text that an approver reads, and the top-level input fields that the approval page hides.
+type OpAsk struct {
+	Text   string   `json:"text"`
+	Secret []string `json:"secret,omitempty"`
+}
+
+// Caller is the verified member that called an op; the Worker checked its level before it sent the op.
+type Caller struct {
+	LeafID     string `json:"leafId"`
+	Verifier   string `json:"verifier"`
+	ExternalID string `json:"externalId"`
+}
+
+// Op is an `op` frame of the daemon. The plugin answers it once with Reply.
+type Op struct {
+	ID     string          `json:"id"`
+	Op     string          `json:"op"`
+	CardID *string         `json:"cardId"`
+	Caller Caller          `json:"caller"`
+	Input  json.RawMessage `json:"input"`
+}
+
 type writeRequest struct {
 	ctx   context.Context
 	frame []byte
+	// written gets the write outcome when it is not nil.
+	written chan error
 }
 
 type Client struct {
@@ -79,6 +111,7 @@ type Client struct {
 	stop      func()
 	done      chan struct{}
 	events    chan Event
+	ops       chan Op
 	writes    chan writeRequest
 	closeOnce sync.Once
 	sequence  atomic.Uint64
@@ -120,6 +153,7 @@ func newClient(input io.WriteCloser, output io.ReadCloser, stop func()) *Client 
 		stop:    stop,
 		done:    make(chan struct{}),
 		events:  make(chan Event, 32),
+		ops:     make(chan Op, 8),
 		writes:  make(chan writeRequest, 64),
 		pending: make(map[string]chan json.RawMessage),
 	}
@@ -130,6 +164,47 @@ func newClient(input io.WriteCloser, output io.ReadCloser, stop func()) *Client 
 
 func (c *Client) Done() <-chan struct{} { return c.done }
 func (c *Client) Events() <-chan Event  { return c.events }
+
+// Ops yields the `op` frames of the daemon. Each one needs exactly one Reply.
+func (c *Client) Ops() <-chan Op { return c.ops }
+
+// Reply sends the `result` of an op and returns once the frame is written to the socket, so a caller can
+// restart the process right after it without losing the answer. A nil failure answers ok with data.
+func (c *Client) Reply(ctx context.Context, id string, data any, failure error) error {
+	message := map[string]any{"type": "result", "id": id, "ok": failure == nil}
+	if failure == nil {
+		message["data"] = data
+	} else {
+		text := failure.Error()
+		if text == "" {
+			text = "the op failed"
+		}
+		if len(text) > 4096 { // The daemon takes an error text of at most 4096 characters.
+			text = text[:4096]
+		}
+		message["error"] = text
+	}
+	frame, err := json.Marshal(message)
+	if err != nil {
+		return errors.New("invalid op result")
+	}
+	written := make(chan error, 1)
+	select {
+	case c.writes <- writeRequest{ctx, append(frame, '\n'), written}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return ErrDisconnected
+	}
+	select {
+	case err := <-written:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return ErrDisconnected
+	}
+}
 
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
@@ -160,7 +235,7 @@ func (c *Client) Call(ctx context.Context, kind string, fields map[string]any) (
 	c.mu.Unlock()
 	defer func() { c.mu.Lock(); delete(c.pending, id); c.mu.Unlock() }()
 	select {
-	case c.writes <- writeRequest{ctx, append(frame, '\n')}:
+	case c.writes <- writeRequest{ctx: ctx, frame: append(frame, '\n')}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-c.done:
@@ -198,10 +273,17 @@ func (c *Client) write() {
 		case <-c.done:
 			return
 		case request := <-c.writes:
-			if request.ctx.Err() != nil {
+			if err := request.ctx.Err(); err != nil {
+				if request.written != nil {
+					request.written <- err
+				}
 				continue
 			}
-			if _, err := io.Copy(c.input, bytes.NewReader(request.frame)); err != nil {
+			_, err := io.Copy(c.input, bytes.NewReader(request.frame))
+			if request.written != nil {
+				request.written <- err
+			}
+			if err != nil {
 				c.Close()
 				return
 			}
@@ -233,6 +315,21 @@ func (c *Client) read() {
 			continue
 		}
 		switch message.Type {
+		case "op":
+			var op Op
+			if json.Unmarshal(scanner.Bytes(), &op) != nil || op.ID == "" {
+				return
+			}
+			select {
+			case c.ops <- op:
+			case <-c.done:
+				return
+			default:
+				// Every op needs an answer, so a full queue answers at once instead of leaving the caller waiting.
+				go func() {
+					_ = c.Reply(context.Background(), op.ID, nil, errors.New("claude-proxy is busy with other ops; try again"))
+				}()
+			}
 		case "state", "grants-changed", "reach-changed":
 			var event Event
 			if json.Unmarshal(scanner.Bytes(), &event) != nil {
@@ -250,8 +347,8 @@ func (c *Client) read() {
 }
 
 // Register queries daemon status (for machineId and server) and registers the
-// claude-proxy plugin over plugins.sock.
-func (c *Client) Register(ctx context.Context) (Registration, error) {
+// claude-proxy plugin and its ops over plugins.sock.
+func (c *Client) Register(ctx context.Context, ops []OpSpec) (Registration, error) {
 	statusRaw, err := c.Call(ctx, "status", nil)
 	if err != nil {
 		return Registration{}, err
@@ -272,7 +369,7 @@ func (c *Client) Register(ctx context.Context) (Registration, error) {
 	regRaw, err := c.Call(ctx, "register", map[string]any{
 		"plugin":  Provider,
 		"version": Protocol,
-		"ops":     []any{},
+		"ops":     append([]OpSpec{}, ops...),
 	})
 	if err != nil {
 		return Registration{}, err
@@ -350,7 +447,8 @@ func EndpointHostname(serverURL, machineID string) string {
 	return fmt.Sprintf("claude-proxy-%s.%s", machineID, zone)
 }
 
-func endpointBody(status, hostname string) map[string]any {
+// EndpointBody is the card body of this machine's claude-proxy card. hostname is "" when the machine does not publish.
+func EndpointBody(status, hostname string) map[string]any {
 	body := map[string]any{"title": "Claude proxy", "status": status}
 	if hostname != "" {
 		body["address"] = hostname
@@ -371,10 +469,17 @@ func isNotFound(err error) bool {
 	return errors.As(err, &refused) && refused.Code == "not-found"
 }
 
-// EnsureCard marks the endpoint card cardID online, or creates the card when cardID is "" or kitshn
+// SetState writes the machine scope of this plugin's kitshn state. The daemon pushes it back as a `state` event.
+func (c *Client) SetState(ctx context.Context, blob any) error {
+	_, err := c.Call(ctx, "state-set", map[string]any{"blob": blob, "scope": "machine"})
+	return err
+}
+
+// EnsureCard writes body to this machine's card cardID, or creates the card when cardID is "" or kitshn
 // has no such card. It returns the card ID in use, which the caller persists before it calls Expose.
-func (c *Client) EnsureCard(ctx context.Context, cardID, machineID, serverURL string) (string, error) {
-	body := endpointBody("online", EndpointHostname(serverURL, machineID))
+// Every machine keeps one card, publishing or not: `claude-proxy.deploy` reaches a machine only through a card
+// of a claude-proxy kind placed on it.
+func (c *Client) EnsureCard(ctx context.Context, cardID, machineID string, body map[string]any) (string, error) {
 	if cardID != "" {
 		err := c.setData(ctx, cardID, body)
 		if isNotFound(err) {
@@ -422,15 +527,8 @@ func (c *Client) Expose(ctx context.Context, cardID, machineID, serverURL string
 	return err
 }
 
-// Withdraw removes the tunnel exposure and marks the endpoint card cardID stopped.
-// It skips the card when cardID is "" or kitshn no longer has it.
-func (c *Client) Withdraw(ctx context.Context, cardID string) error {
+// Withdraw removes the tunnel exposure of this plugin.
+func (c *Client) Withdraw(ctx context.Context) error {
 	_, err := c.Call(ctx, "expose", map[string]any{"exposures": []any{}})
-	if cardID == "" {
-		return err
-	}
-	if setErr := c.setData(ctx, cardID, endpointBody("stopped", "")); setErr != nil && !isNotFound(setErr) {
-		err = errors.Join(err, setErr)
-	}
 	return err
 }

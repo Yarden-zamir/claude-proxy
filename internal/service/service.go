@@ -14,11 +14,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/Yarden-zamir/claude-proxy/internal/coreconfig"
+	"github.com/Yarden-zamir/claude-proxy/internal/deploy"
 	"github.com/Yarden-zamir/claude-proxy/internal/gateway"
 	"github.com/Yarden-zamir/claude-proxy/internal/kitshn"
 	"github.com/Yarden-zamir/claude-proxy/internal/placement"
@@ -27,6 +29,17 @@ import (
 type handlerBox struct{ handler http.Handler }
 
 var errListenerStopped = errors.New("proxy listener stopped unexpectedly")
+
+// ErrRestart ends Run after `claude-proxy.deploy` replaced the binary; the caller exits with deploy.ExitRestart.
+var ErrRestart = errors.New("a deploy replaced the gateway binary")
+
+// ops are the ops that this plugin registers. `env` carries the release token, so an approval page hides it.
+var ops = []kitshn.OpSpec{{
+	Name:  deploy.OpName,
+	Mode:  "call",
+	Level: "control",
+	Ask:   &kitshn.OpAsk{Text: "Install a claude-proxy release on this machine and restart its gateway[, with {config}].", Secret: []string{"env"}},
+}}
 
 type cachedPlacement struct {
 	MachineID string          `json:"machineId"`
@@ -59,6 +72,11 @@ type Service struct {
 	listen     func(string, string) (net.Listener, error)
 	// K-725: each protocol warning and refusal reason goes to the log once.
 	loggedOnce map[string]bool
+	// executable is the running binary that a deploy replaces; transport carries its downloads (nil: default).
+	executable string
+	transport  http.RoundTripper
+	deploying  atomic.Bool
+	restart    chan struct{}
 }
 
 func New(dataDir, kitshnCLI string) (*Service, error) {
@@ -81,7 +99,9 @@ func New(dataDir, kitshnCLI string) (*Service, error) {
 		return nil, err
 	}
 	core, _ := os.ReadFile(filepath.Join(dataDir, "config.yaml"))
-	return &Service{dataDir: dataDir, kitshnCLI: kitshnCLI, instance: instance, cardID: cardID, clientPath: filepath.Join(home, ".claude", "settings.json"), corePort: coreconfig.Port(core), access: kitshn.NewAccess(), listen: net.Listen, serveError: make(chan error, 1), loggedOnce: map[string]bool{}}, nil
+	// An unknown executable stays "", so a deploy refuses instead of replacing the wrong file.
+	executable, _ := os.Executable()
+	return &Service{dataDir: dataDir, kitshnCLI: kitshnCLI, instance: instance, cardID: cardID, clientPath: filepath.Join(home, ".claude", "settings.json"), corePort: coreconfig.Port(core), access: kitshn.NewAccess(), listen: net.Listen, serveError: make(chan error, 1), loggedOnce: map[string]bool{}, executable: executable, restart: make(chan struct{}, 1)}, nil
 }
 
 func loadInstance(dataDir string) (string, error) {
@@ -158,7 +178,7 @@ func (s *Service) Run(ctx context.Context) error {
 	delay := time.Second
 	for ctx.Err() == nil {
 		if err := s.connected(ctx); err != nil && ctx.Err() == nil {
-			if errors.Is(err, errListenerStopped) {
+			if errors.Is(err, errListenerStopped) || errors.Is(err, ErrRestart) {
 				return err
 			}
 			// K-725: show a refusal once and keep the normal reconnect cadence,
@@ -177,6 +197,9 @@ func (s *Service) Run(ctx context.Context) error {
 		case err := <-s.serveError:
 			timer.Stop()
 			return err
+		case <-s.restart:
+			timer.Stop()
+			return ErrRestart
 		case <-timer.C:
 		}
 		if delay < 15*time.Second {
@@ -194,7 +217,7 @@ func (s *Service) connected(ctx context.Context) error {
 	defer client.Close()
 	defer s.access.Disconnect(client)
 	requestContext, cancel := context.WithTimeout(ctx, 10*time.Second)
-	registration, err := client.Register(requestContext)
+	registration, err := client.Register(requestContext, ops)
 	cancel()
 	if err != nil {
 		return err
@@ -272,6 +295,11 @@ drain:
 			return nil
 		case err := <-s.serveError:
 			return err
+		case <-s.restart:
+			return ErrRestart
+		case op := <-client.Ops():
+			// An op runs beside this loop, so a long download never holds back a revocation.
+			go s.handleOp(ctx, client, op, s.cardID, s.machineID, parts)
 		case <-client.Done():
 			if ctx.Err() != nil {
 				return nil
@@ -346,12 +374,21 @@ func (s *Service) sync(ctx context.Context, client *kitshn.Client, parts placeme
 func (s *Service) report(ctx context.Context, client *kitshn.Client) error {
 	requestContext, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if !s.lastState.Enabled || s.lastState.Role != "publish" {
-		return client.Withdraw(requestContext, s.cardID)
+	publishing := s.lastState.Enabled && s.lastState.Role == "publish"
+	var withdrawErr error
+	status, hostname := s.lastState.Role, ""
+	if publishing {
+		status, hostname = "online", kitshn.EndpointHostname(s.serverURL, s.machineID)
+	} else {
+		// Stop the exposure before anything else, as the card update can fail.
+		withdrawErr = client.Withdraw(requestContext)
+		if !s.lastState.Enabled {
+			status = "stopped"
+		}
 	}
-	cardID, err := client.EnsureCard(requestContext, s.cardID, s.machineID, s.serverURL)
+	cardID, err := client.EnsureCard(requestContext, s.cardID, s.machineID, kitshn.EndpointBody(status, hostname))
 	if err != nil {
-		return err
+		return errors.Join(withdrawErr, err)
 	}
 	var newCardErr error
 	if cardID != s.cardID {
@@ -361,7 +398,69 @@ func (s *Service) report(ctx context.Context, client *kitshn.Client) error {
 		s.cardID = cardID
 		newCardErr = errors.Join(s.saveCardID(cardID), s.access.Connect(client, cardID, kitshn.IdentityHeaders))
 	}
+	if !publishing {
+		return errors.Join(withdrawErr, newCardErr)
+	}
 	return errors.Join(newCardErr, client.Expose(requestContext, cardID, s.machineID, s.serverURL, s.lastState.ListenPort))
+}
+
+// handleOp answers one op of the daemon. After a deploy that replaced the binary, it asks Run to end only once
+// the answer is on the socket, so `kitshn deploy` gets its result before the gateway restarts.
+func (s *Service) handleOp(ctx context.Context, client *kitshn.Client, op kitshn.Op, cardID, machineID string, parts placement.Parts) {
+	data, restart, err := s.runOp(ctx, client, op, cardID, machineID, parts)
+	replyContext, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if replyErr := client.Reply(replyContext, op.ID, data, err); replyErr != nil {
+		log.Print("Kitshn op result could not be sent")
+	}
+	if err != nil {
+		log.Printf("%s failed: %q", op.Op, err.Error())
+	}
+	// Restart even when the answer was lost: the new binary is already in place, and a later crash would start it.
+	if restart {
+		select {
+		case s.restart <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (s *Service) runOp(ctx context.Context, client *kitshn.Client, op kitshn.Op, cardID, machineID string, parts placement.Parts) (any, bool, error) {
+	if op.Op != deploy.OpName {
+		return nil, false, fmt.Errorf("claude-proxy has no op %s", op.Op)
+	}
+	if op.CardID == nil || cardID == "" || *op.CardID != cardID {
+		return nil, false, errors.New("claude-proxy.deploy reaches only this machine's claude-proxy card")
+	}
+	if !s.deploying.CompareAndSwap(false, true) {
+		return nil, false, errors.New("another claude-proxy deploy is running on this machine, or it is restarting")
+	}
+	input, config, err := deploy.ParseInput(op.Input, cardID)
+	if err != nil {
+		s.deploying.Store(false)
+		return nil, false, err
+	}
+	deployer := &deploy.Deployer{
+		Executable: s.executable,
+		BinDir:     filepath.Join(s.dataDir, "bin"),
+		MachineID:  machineID,
+		GOOS:       runtime.GOOS,
+		GOARCH:     runtime.GOARCH,
+		Transport:  s.transport,
+		SetPlacement: func(ctx context.Context, machine json.RawMessage) error {
+			return client.SetState(ctx, placement.Parts{Shared: parts.Shared, Machine: machine})
+		},
+	}
+	result, err := deployer.Install(ctx, input, config)
+	// After a swap the lock stays taken until the restart, so a second deploy cannot replace `.previous`. A swap
+	// that could not be undone after a refused placement still restarts into the new binary.
+	if !result.Changed {
+		s.deploying.Store(false)
+	}
+	if err != nil {
+		return nil, result.Changed, err
+	}
+	return result, result.Changed, nil
 }
 
 func (s *Service) saveCardID(cardID string) error {

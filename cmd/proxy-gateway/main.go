@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -12,12 +14,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Yarden-zamir/claude-proxy/internal/deploy"
 	"github.com/Yarden-zamir/claude-proxy/internal/gateway"
 	"github.com/Yarden-zamir/claude-proxy/internal/install"
 	"github.com/Yarden-zamir/claude-proxy/internal/service"
 )
 
 func main() {
+	version := flag.Bool(deploy.VersionFlag, false, "print the version and kitshn protocol, then exit")
 	configPath := flag.String("config", "", "explicit standalone local-router config, instead of provider mode")
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -32,6 +36,10 @@ func main() {
 	proxyPort := flag.Int("proxy-port", 0, "existing local CLIProxyAPI port; detected from its config by default")
 	listenPort := flag.Int("listen-port", 0, "initial gateway port; defaults depend on its role")
 	flag.Parse()
+	if *version {
+		fmt.Println(deploy.VersionLine())
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if *uninstallService {
@@ -63,6 +71,10 @@ func main() {
 			log.Fatal(err)
 		}
 		if err := runner.Run(ctx); err != nil {
+			if errors.Is(err, service.ErrRestart) {
+				log.Print("a deploy replaced the gateway; exiting so its supervisor starts the new binary")
+				os.Exit(deploy.ExitRestart)
+			}
 			log.Fatal(err)
 		}
 		return
