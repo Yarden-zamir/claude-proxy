@@ -145,12 +145,16 @@ On each machine, the gateway:
 2. reads the release from `api.github.com/repos/Yarden-zamir/claude-proxy/releases` only, with the token in
    `env.RELEASE_TOKEN`, and refuses any other asset address or a redirect away from GitHub;
 3. checks the binary of its platform against `SHA256SUMS.txt`. When the running binary already matches, it stops here;
-4. renames the running binary to `<name>.previous` and puts the new one at its path;
-5. answers kitshn, then exits with code 75. launchd, systemd (`Restart=on-failure`) or Task Scheduler (restart on
-   failure, and the 5-minute watchdog) starts the new binary.
+4. runs the new binary with `-version`, so a binary that cannot start here is never installed;
+5. renames the running binary to `<name>.previous` and puts the new one at its path;
+6. writes `placement`, when the config sets one. If kitshn refuses it, the previous binary goes back;
+7. answers kitshn, then exits with code 75. launchd, systemd (`Restart=on-failure`) or Task Scheduler (restart on
+   failure, and the 5-minute watchdog) starts the new binary. On Windows the restart can take 1 to 5 minutes.
 
-Any failed check leaves the machine as it was. To roll back, set `release` to an older `v-<sha12>` tag in
-`kitshn.config.ts`, or move `<name>.previous` back by hand. A restart ends open publishing streams; their callers retry.
+The whole deploy has 8 minutes, so it ends before kitshn's 10-minute op timeout. Any failed check leaves the machine as
+it was. To roll back, set `release` to an older `v-<sha12>` tag in `kitshn.config.ts`, or move `<name>.previous` back by
+hand. A restart ends open streams through the gateway: publishing streams on a `publish` machine, and local Claude
+streams on a `client` or `local` machine. Their callers retry.
 The deploy never touches CLIProxyAPI: the core stays under its own service and keeps its streams.
 
 Setup, once:

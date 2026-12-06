@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,9 @@ type fakeGitHub struct {
 	release  map[string]any
 	files    map[string][]byte // by asset id
 	storage  string            // redirect host for asset bytes; "" serves them directly
+	signed   string            // query of the storage redirect, like GitHub's short-lived signature
+	broken   error             // when set, the storage host fails with it
+	status   int               // when set, the storage host answers it
 	requests []*http.Request
 }
 
@@ -58,14 +62,39 @@ func (f *fakeGitHub) RoundTrip(request *http.Request) (*http.Response, error) {
 	case strings.HasPrefix(address, assetPrefix):
 		id := strings.TrimPrefix(address, assetPrefix)
 		if f.storage != "" {
-			return respond(http.StatusFound, nil, http.Header{"Location": {"https://" + f.storage + "/asset/" + id}})
+			location := "https://" + f.storage + "/asset/" + id
+			if f.signed != "" {
+				location += "?" + f.signed
+			}
+			return respond(http.StatusFound, nil, http.Header{"Location": {location}})
 		}
 		return respond(http.StatusOK, f.files[id], nil)
 	case request.URL.Host == f.storage && strings.HasPrefix(request.URL.Path, "/asset/"):
+		if f.broken != nil {
+			return nil, f.broken
+		}
+		if f.status != 0 {
+			return respond(f.status, nil, nil)
+		}
 		return respond(http.StatusOK, f.files[strings.TrimPrefix(request.URL.Path, "/asset/")], nil)
 	}
 	return respond(http.StatusNotFound, nil, nil)
 }
+
+// startsHere skips a test whose fake release binary, a shell script, must pass the smoke check: Windows cannot run it.
+func startsHere(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake release binary is a shell script")
+	}
+}
+
+// gateway is a release binary that passes the smoke check where startsHere holds: it prints a proxy-gateway version.
+func gateway(name string) []byte {
+	return []byte("#!/bin/sh\necho 'proxy-gateway " + name + " kitshn-protocol 4.0.0'\n")
+}
+
+func sumsFor(binary []byte) string { return digest(binary) + "  " + AssetName("linux", "amd64") + "\n" }
 
 func digest(data []byte) string {
 	sum := sha256.Sum256(data)
@@ -110,8 +139,9 @@ func binFiles(t *testing.T, dir string) []string {
 }
 
 func TestInstallSwapsInAVerifiedReleaseAndKeepsThePrevious(t *testing.T) {
-	next := []byte("new gateway")
-	github := newFakeGitHub(next, digest(next)+"  "+AssetName("linux", "amd64")+"\n"+strings.Repeat("0", 64)+"  other\n")
+	startsHere(t)
+	next := gateway("new")
+	github := newFakeGitHub(next, sumsFor(next)+strings.Repeat("0", 64)+"  other\n")
 	d, executable := installed(t, []byte("old gateway"))
 	d.Transport = github
 	in, cfg := input(t, `{"release":"`+tag+`"}`)
@@ -144,8 +174,8 @@ func TestInstallSwapsInAVerifiedReleaseAndKeepsThePrevious(t *testing.T) {
 }
 
 func TestInstallLeavesTheMachineAloneWhenAnyCheckFails(t *testing.T) {
-	next := []byte("new gateway")
-	good := digest(next) + "  " + AssetName("linux", "amd64") + "\n"
+	next := gateway("new")
+	good := sumsFor(next)
 	for _, test := range []struct {
 		name  string
 		setup func(*fakeGitHub)
@@ -163,6 +193,10 @@ func TestInstallLeavesTheMachineAloneWhenAnyCheckFails(t *testing.T) {
 			f.release["assets"] = []map[string]any{{"name": SumsAsset, "url": "https://evil.example/repos/" + Repository + "/releases/assets/1"}}
 		}, "refused the asset address"},
 		{"redirect off GitHub", func(f *fakeGitHub) { f.storage = "evil.example" }, "refused a redirect"},
+		{"binary that does not start", func(f *fakeGitHub) {
+			broken := []byte("#!/bin/sh\nexit 1\n")
+			f.files["2"], f.files["1"] = broken, []byte(sumsFor(broken))
+		}, "does not start"},
 		{"another tag answered", func(f *fakeGitHub) { f.release["tag_name"] = "v-ffffffffffff" }, "answered the release"},
 		{"missing asset", func(f *fakeGitHub) {
 			f.release["assets"] = []map[string]any{{"name": SumsAsset, "url": assetPrefix + "1"}}
@@ -265,5 +299,73 @@ func TestCheckAssetURL(t *testing.T) {
 		if err := CheckAssetURL(raw); (err == nil) != ok {
 			t.Errorf("CheckAssetURL(%q) = %v, want ok %v", raw, err, ok)
 		}
+	}
+}
+
+func TestInstallChecksPlacementBeforeAnyDownload(t *testing.T) {
+	d, executable := installed(t, []byte("old gateway"))
+	d.MachineID = "machine-1"
+	d.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("no request expected") })
+	d.SetPlacement = func(context.Context, json.RawMessage) error {
+		t.Fatal("wrote a placement that routes to its own machine")
+		return nil
+	}
+	in, cfg := input(t, `{"placement":{"enabled":true,"role":"client","preferredMachine":"machine-1"}}`)
+	if _, err := d.Install(context.Background(), in, cfg); err == nil || !strings.Contains(err.Error(), "its own machine") {
+		t.Fatalf("error %v", err)
+	}
+	if got, _ := os.ReadFile(executable); string(got) != "old gateway" {
+		t.Fatal("the binary changed")
+	}
+}
+
+func TestInstallPutsThePreviousBinaryBackWhenKitshnRefusesThePlacement(t *testing.T) {
+	startsHere(t)
+	next := gateway("new")
+	d, executable := installed(t, []byte("old gateway"))
+	d.Transport = newFakeGitHub(next, sumsFor(next))
+	d.SetPlacement = func(context.Context, json.RawMessage) error {
+		if got, _ := os.ReadFile(executable); !bytes.Equal(got, next) {
+			t.Fatal("placement was written before the swap")
+		}
+		return errors.New("refused")
+	}
+	in, cfg := input(t, `{"placement":{"enabled":true,"role":"local"}}`)
+	result, err := d.Install(context.Background(), in, cfg)
+	if err == nil || result.Changed {
+		t.Fatalf("result %+v, error %v", result, err)
+	}
+	if got, _ := os.ReadFile(executable); string(got) != "old gateway" {
+		t.Fatalf("the previous binary is not back: %q", got)
+	}
+	if names := binFiles(t, d.BinDir); len(names) != 1 {
+		t.Fatalf("files left behind: %v", names)
+	}
+}
+
+func TestDownloadErrorsHideTheSignedStorageQuery(t *testing.T) {
+	next := gateway("new")
+	for name, setup := range map[string]func(*fakeGitHub){
+		"storage fails":   func(f *fakeGitHub) { f.broken = errors.New("connection reset") },
+		"storage answers": func(f *fakeGitHub) { f.status = http.StatusForbidden },
+		"redirect off GitHub": func(f *fakeGitHub) {
+			f.storage = "evil.example"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			github := newFakeGitHub(next, sumsFor(next))
+			github.signed = "X-Amz-Signature=secret-signature&sig=secret-signature"
+			setup(github)
+			d, _ := installed(t, []byte("old gateway"))
+			d.Transport = github
+			in, cfg := input(t, `null`)
+			_, err := d.Install(context.Background(), in, cfg)
+			if err == nil {
+				t.Fatal("the deploy passed")
+			}
+			if strings.Contains(err.Error(), "secret-signature") || !strings.Contains(err.Error(), "/asset/1") {
+				t.Fatalf("error %q", err)
+			}
+		})
 	}
 }

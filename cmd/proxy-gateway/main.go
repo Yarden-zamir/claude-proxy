@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -20,6 +21,7 @@ import (
 )
 
 func main() {
+	version := flag.Bool(deploy.VersionFlag, false, "print the version and kitshn protocol, then exit")
 	configPath := flag.String("config", "", "explicit standalone local-router config, instead of provider mode")
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -34,6 +36,10 @@ func main() {
 	proxyPort := flag.Int("proxy-port", 0, "existing local CLIProxyAPI port; detected from its config by default")
 	listenPort := flag.Int("listen-port", 0, "initial gateway port; defaults depend on its role")
 	flag.Parse()
+	if *version {
+		fmt.Println(deploy.VersionLine())
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if *uninstallService {

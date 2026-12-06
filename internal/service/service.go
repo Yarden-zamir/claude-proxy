@@ -38,7 +38,7 @@ var ops = []kitshn.OpSpec{{
 	Name:  deploy.OpName,
 	Mode:  "call",
 	Level: "control",
-	Ask:   &kitshn.OpAsk{Text: "Install a claude-proxy release on this machine and restart its gateway.", Secret: []string{"env"}},
+	Ask:   &kitshn.OpAsk{Text: "Install a claude-proxy release on this machine and restart its gateway[, with {config}].", Secret: []string{"env"}},
 }}
 
 type cachedPlacement struct {
@@ -299,7 +299,7 @@ drain:
 			return ErrRestart
 		case op := <-client.Ops():
 			// An op runs beside this loop, so a long download never holds back a revocation.
-			go s.handleOp(ctx, client, op, s.cardID, parts)
+			go s.handleOp(ctx, client, op, s.cardID, s.machineID, parts)
 		case <-client.Done():
 			if ctx.Err() != nil {
 				return nil
@@ -406,8 +406,8 @@ func (s *Service) report(ctx context.Context, client *kitshn.Client) error {
 
 // handleOp answers one op of the daemon. After a deploy that replaced the binary, it asks Run to end only once
 // the answer is on the socket, so `kitshn deploy` gets its result before the gateway restarts.
-func (s *Service) handleOp(ctx context.Context, client *kitshn.Client, op kitshn.Op, cardID string, parts placement.Parts) {
-	data, restart, err := s.runOp(ctx, client, op, cardID, parts)
+func (s *Service) handleOp(ctx context.Context, client *kitshn.Client, op kitshn.Op, cardID, machineID string, parts placement.Parts) {
+	data, restart, err := s.runOp(ctx, client, op, cardID, machineID, parts)
 	replyContext, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if replyErr := client.Reply(replyContext, op.ID, data, err); replyErr != nil {
@@ -425,7 +425,7 @@ func (s *Service) handleOp(ctx context.Context, client *kitshn.Client, op kitshn
 	}
 }
 
-func (s *Service) runOp(ctx context.Context, client *kitshn.Client, op kitshn.Op, cardID string, parts placement.Parts) (any, bool, error) {
+func (s *Service) runOp(ctx context.Context, client *kitshn.Client, op kitshn.Op, cardID, machineID string, parts placement.Parts) (any, bool, error) {
 	if op.Op != deploy.OpName {
 		return nil, false, fmt.Errorf("claude-proxy has no op %s", op.Op)
 	}
@@ -443,6 +443,7 @@ func (s *Service) runOp(ctx context.Context, client *kitshn.Client, op kitshn.Op
 	deployer := &deploy.Deployer{
 		Executable: s.executable,
 		BinDir:     filepath.Join(s.dataDir, "bin"),
+		MachineID:  machineID,
 		GOOS:       runtime.GOOS,
 		GOARCH:     runtime.GOARCH,
 		Transport:  s.transport,
@@ -451,12 +452,13 @@ func (s *Service) runOp(ctx context.Context, client *kitshn.Client, op kitshn.Op
 		},
 	}
 	result, err := deployer.Install(ctx, input, config)
-	// After a swap the lock stays taken until the restart, so a second deploy cannot replace `.previous`.
-	if err != nil || !result.Changed {
+	// After a swap the lock stays taken until the restart, so a second deploy cannot replace `.previous`. A swap
+	// that could not be undone after a refused placement still restarts into the new binary.
+	if !result.Changed {
 		s.deploying.Store(false)
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, result.Changed, err
 	}
 	return result, result.Changed, nil
 }

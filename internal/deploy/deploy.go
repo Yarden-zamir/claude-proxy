@@ -15,10 +15,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 
+	"github.com/Yarden-zamir/claude-proxy/internal/kitshn"
 	"github.com/Yarden-zamir/claude-proxy/internal/placement"
 )
 
@@ -42,7 +45,29 @@ const (
 	maxSums       = 64 << 10
 	maxRelease    = 1 << 20
 	defaultLatest = "latest"
+	// installTimeout stays below the 10-minute op timeout of the kitshn Worker, so an op that kitshn already
+	// failed never swaps the binary afterwards.
+	installTimeout = 8 * time.Minute
+	smokeTimeout   = 5 * time.Second
 )
+
+// VersionFlag makes proxy-gateway print VersionLine and exit 0. A deploy runs the staged binary with it before the swap.
+const VersionFlag = "version"
+
+const versionPrefix = "proxy-gateway "
+
+// VersionLine names this build and the kitshn protocol it speaks.
+func VersionLine() string {
+	revision := "unknown"
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "vcs.revision" && setting.Value != "" {
+				revision = setting.Value
+			}
+		}
+	}
+	return versionPrefix + revision + " kitshn-protocol " + kitshn.Protocol
+}
 
 // ExitRestart is the exit code after a deploy. It is not 0, so systemd `Restart=on-failure` and Task Scheduler
 // `RestartOnFailure` start the new binary too; launchd `KeepAlive` restarts on any exit.
@@ -81,6 +106,8 @@ type Deployer struct {
 	Executable string
 	// BinDir is `<data dir>/bin`, where the gateway service runs its binary.
 	BinDir string
+	// MachineID is this machine's kitshn ID; a placement for it must not route to itself.
+	MachineID string
 	// GOOS and GOARCH select the release asset.
 	GOOS, GOARCH string
 	// Transport carries the HTTP requests; nil means http.DefaultTransport.
@@ -176,17 +203,32 @@ func checkRedirect(request *http.Request, via []*http.Request) error {
 	host := request.URL.Hostname()
 	if len(via) >= 5 || request.URL.Scheme != "https" ||
 		!(host == "api.github.com" || host == "github.com" || strings.HasSuffix(host, ".githubusercontent.com")) {
-		return fmt.Errorf("refused a redirect to %s", request.URL.Redacted())
+		return fmt.Errorf("refused a redirect to %s", withoutQuery(request.URL))
 	}
 	return nil
 }
 
-// Install puts the release of config on this machine. It changes nothing when any check fails.
+// Install puts the release of config on this machine. It changes nothing when any check fails, and it writes the
+// placement only once the binary is in place; when kitshn refuses the placement, it puts the previous binary back.
 func (d *Deployer) Install(ctx context.Context, input Input, config Config) (Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, installTimeout)
+	defer cancel()
 	if err := d.checkExecutable(); err != nil {
 		return Result{}, err
 	}
-	client := &http.Client{Transport: d.Transport, CheckRedirect: checkRedirect, Timeout: 5 * time.Minute}
+	if len(config.Placement) > 0 {
+		if d.SetPlacement == nil {
+			return Result{}, errors.New("this gateway cannot write its kitshn placement")
+		}
+		state, err := placement.Parse(placement.Parts{Machine: config.Placement})
+		if err == nil {
+			err = state.ValidateFor(d.MachineID)
+		}
+		if err != nil {
+			return Result{}, fmt.Errorf("plugin.config.placement: %w", err)
+		}
+	}
+	client := &http.Client{Transport: d.Transport, CheckRedirect: checkRedirect}
 	token := strings.TrimSpace(input.Env[TokenEnv])
 	release, err := fetchRelease(ctx, client, token, config.Release)
 	if err != nil {
@@ -210,30 +252,52 @@ func (d *Deployer) Install(ctx context.Context, input Input, config Config) (Res
 	if err != nil {
 		return Result{}, err
 	}
-	staged := ""
 	if running != want {
-		staged, err = d.stage(ctx, client, token, binaryURL, want)
+		staged, err := d.stage(ctx, client, token, binaryURL, want)
 		if err != nil {
 			return Result{}, err
 		}
 		defer os.Remove(staged) // A no-op once swap renamed it.
-	}
-	if len(config.Placement) > 0 {
-		if d.SetPlacement == nil {
-			return Result{}, errors.New("this gateway cannot write its kitshn placement")
+		if err := smokeCheck(ctx, staged); err != nil {
+			return Result{}, err
 		}
-		if err := d.SetPlacement(ctx, config.Placement); err != nil {
-			return Result{}, fmt.Errorf("kitshn did not take the placement: %w", err)
+		// The last check before the swap: past it, kitshn may already have failed the op.
+		if err := ctx.Err(); err != nil {
+			return Result{}, fmt.Errorf("the deploy ran out of time before the swap: %w", err)
 		}
-		result.Placement = true
-	}
-	if staged != "" {
 		if err := swap(d.Executable, staged); err != nil {
 			return Result{}, err
 		}
 		result.Changed = true
 	}
+	if len(config.Placement) > 0 {
+		if err := d.SetPlacement(ctx, config.Placement); err != nil {
+			err = fmt.Errorf("kitshn did not take the placement: %w", err)
+			if result.Changed {
+				if restoreErr := unswap(d.Executable); restoreErr != nil {
+					// The new binary stays; the caller restarts into it.
+					return result, errors.Join(err, restoreErr)
+				}
+			}
+			return Result{}, err
+		}
+		result.Placement = true
+	}
 	return result, nil
+}
+
+// smokeCheck runs the staged binary with -version, so a binary that cannot start on this machine is never swapped in.
+func smokeCheck(ctx context.Context, path string) error {
+	ctx, cancel := context.WithTimeout(ctx, smokeTimeout)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, path, "-"+VersionFlag).Output()
+	if err == nil && !strings.HasPrefix(string(output), versionPrefix) {
+		err = errors.New("it printed no proxy-gateway version")
+	}
+	if err != nil {
+		return fmt.Errorf("the downloaded binary does not start on this machine (-%s): %v", VersionFlag, err)
+	}
+	return nil
 }
 
 // checkExecutable refuses a binary that no gateway service runs, such as `go run`, which would not come back.
@@ -302,6 +366,14 @@ func get(ctx context.Context, client *http.Client, token, address, accept string
 	}
 	response, err := client.Do(request)
 	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil {
+				urlErr.URL = withoutQuery(parsed)
+			} else {
+				urlErr.URL = "(an address GitHub redirected to)"
+			}
+		}
 		return fmt.Errorf("cannot reach GitHub releases: %w", err)
 	}
 	defer response.Body.Close()
@@ -310,16 +382,27 @@ func get(ctx context.Context, client *http.Client, token, address, accept string
 		if response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusUnauthorized {
 			hint = "; the repository is private, so set the GitHub secret KITSHN_" + TokenEnv + " to a token that reads its contents"
 		}
-		return fmt.Errorf("GitHub answered %d for %s%s", response.StatusCode, request.URL.Redacted(), hint)
+		return fmt.Errorf("GitHub answered %d for %s%s", response.StatusCode, withoutQuery(response.Request.URL), hint)
 	}
 	written, err := io.Copy(into, io.LimitReader(response.Body, limit+1))
 	if err != nil {
 		return fmt.Errorf("download from GitHub failed: %w", err)
 	}
 	if written > limit {
-		return fmt.Errorf("%s is larger than %d bytes", request.URL.Redacted(), limit)
+		return fmt.Errorf("%s is larger than %d bytes", withoutQuery(request.URL), limit)
 	}
 	return nil
+}
+
+// withoutQuery shows an address without its query, fragment and user: GitHub redirects an asset to a short-lived
+// signed storage URL, whose signature must not reach op results or Actions logs.
+func withoutQuery(address *url.URL) string {
+	if address == nil {
+		return "(no address)"
+	}
+	shown := *address
+	shown.RawQuery, shown.ForceQuery, shown.Fragment, shown.RawFragment, shown.User = "", false, "", "", nil
+	return shown.String()
 }
 
 // digestOf reads the digest of asset from `sha256sum` output (`<hex>  <name>` or `<hex> *<name>`).
@@ -398,6 +481,14 @@ func swap(executable, staged string) error {
 			return errors.Join(err, fmt.Errorf("the gateway binary is at %s; move it back to %s", previous, executable))
 		}
 		return err
+	}
+	return nil
+}
+
+// unswap puts `<name>.previous` back at its name, over the binary that swap installed.
+func unswap(executable string) error {
+	if err := os.Rename(executable+".previous", executable); err != nil {
+		return fmt.Errorf("the new gateway binary stays in place; the previous one is at %s.previous: %w", executable, err)
 	}
 	return nil
 }

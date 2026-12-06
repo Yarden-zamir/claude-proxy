@@ -24,6 +24,9 @@ type githubFunc func(*http.Request) (*http.Response, error)
 
 func (f githubFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+// newGateway is a release binary that passes the smoke check of a deploy.
+const newGateway = "#!/bin/sh\necho 'proxy-gateway new kitshn-protocol 4.0.0'\n"
+
 // fakeRelease serves one release with the gateway binary next for this platform.
 func fakeRelease(next []byte) http.RoundTripper {
 	asset := deploy.AssetName(runtime.GOOS, runtime.GOARCH)
@@ -48,6 +51,9 @@ func fakeRelease(next []byte) http.RoundTripper {
 }
 
 func TestDeployOpAnswersThenEndsRunForARestart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake release binary is a shell script")
+	}
 	dataDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dataDir, "client-key"), []byte("synthetic-key"), 0600); err != nil {
 		t.Fatal(err)
@@ -73,7 +79,7 @@ func TestDeployOpAnswersThenEndsRunForARestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.executable, s.transport = executable, fakeRelease([]byte("new gateway"))
+	s.executable, s.transport = executable, fakeRelease([]byte(newGateway))
 	s.clientPath = filepath.Join(dataDir, "synthetic-client.json")
 	s.listen = func(string, string) (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") }
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -106,7 +112,7 @@ func TestDeployOpAnswersThenEndsRunForARestart(t *testing.T) {
 			t.Fatal("the daemon never got the deploy result")
 		}
 	}
-	if got, _ := os.ReadFile(executable); string(got) != "new gateway" {
+	if got, _ := os.ReadFile(executable); string(got) != newGateway {
 		t.Fatalf("service path holds %q", got)
 	}
 }
