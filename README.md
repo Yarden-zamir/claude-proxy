@@ -185,6 +185,7 @@ provider limit. Keep management local, use T3's supported settings action or `t3
 store hold the management key. Do not write T3's userdata files by hand. The publishing guard never exposes management.
 
 When rotating a local client key, add the new core key first, update its private `client-key`, and restart the
-gateway service so that it writes the new key into the Claude settings. Keep the old core key until running Claude
-sessions restart and old callers have drained. The gateway reads the current file on each request, so it accepts the
-new key at once.
+gateway service so that it writes the new key into the Claude settings. On `publish` and disabled machines (where
+Claude calls the core directly), keeping the old core key lets running Claude sessions drain until they restart. On
+`local` and `client` machines, the gateway checks only the current `client-key` file on each request, so running
+sessions get `401` until they restart and new sessions need the gateway restarted to pick up the updated settings.
