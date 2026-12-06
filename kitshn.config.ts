@@ -11,17 +11,14 @@ import { defineApps } from "kitshn";
 // To add a machine (Linux, Windows or macOS): install this gateway there once with `-install`, then add its card ID
 // from `<data dir>/kitshn-card-id`. The other machines are listed below as soon as their card IDs are known.
 export default defineApps({
-  // mac-bbec10
   mac: {
     card: "8be8e13b-212b-4549-824c-1666087fd4d4",
     plugin: { kind: "claude-proxy", config: { release: "latest" } },
   },
-  // vps-11ba8f
   vps: {
     card: "fa9ca77e-53c2-4aa7-a6b9-84d1309c292b",
     plugin: { kind: "claude-proxy", config: { release: "latest" } },
   },
-  // oracle-vps-08e635
   oraclevps: {
     card: "257343d5-032c-4511-b360-8e7f8e037c09",
     plugin: { kind: "claude-proxy", config: { release: "latest" } },

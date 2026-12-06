@@ -142,8 +142,8 @@ the latest. Then the kitshn deploy workflow calls `claude-proxy.deploy` on each 
 On each machine, the gateway:
 
 1. checks that the card is its own and that it runs from `<dataDir>/bin`, where its service starts it;
-2. reads the release from `api.github.com/repos/Yarden-zamir/claude-proxy/releases` only, with the token in
-   `env.RELEASE_TOKEN`, and refuses any other asset address or a redirect away from GitHub;
+2. reads the release from `api.github.com/repos/Yarden-zamir/claude-proxy/releases` only (using `env.RELEASE_TOKEN` if
+   set for private forks), and refuses any other asset address or a redirect away from GitHub;
 3. checks the binary of its platform against `SHA256SUMS.txt`. When the running binary already matches, it stops here;
 4. runs the new binary with `-version`, so a binary that cannot start here is never installed;
 5. renames the running binary to `<name>.previous` and puts the new one at its path;
@@ -159,8 +159,8 @@ The deploy never touches CLIProxyAPI: the core stays under its own service and k
 
 Setup, once:
 
-- Set the GitHub secret `KITSHN_RELEASE_TOKEN` to a fine-grained token with read-only Contents access to this repository
-  only. The repository is private, so the gateway needs it to download releases.
+- If you run a private fork, set the GitHub secret `KITSHN_RELEASE_TOKEN` to a fine-grained token with read-only
+  Contents access to that repository. Public releases need no token.
 - Install a build with `claude-proxy.deploy` on each machine with `-install`. An older gateway registers no op, so
   kitshn cannot reach it.
 - Add each machine's card ID from `<dataDir>/kitshn-card-id` to `kitshn.config.ts`, and give this repository `control`

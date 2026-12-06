@@ -94,5 +94,5 @@ jobs:
       contents: read
       id-token: write
     uses: Yarden-zamir/kitshn/.github/workflows/kitshn-deploy.yml@main
-    # Forwards KITSHN_RELEASE_TOKEN, which claude-proxy.deploy gets as env.RELEASE_TOKEN to read the private releases.
+    # Optional: forwards KITSHN_RELEASE_TOKEN as env.RELEASE_TOKEN if running a private fork.
     secrets: inherit
