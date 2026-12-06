@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Yarden-zamir/claude-proxy/internal/deploy"
 	"github.com/Yarden-zamir/claude-proxy/internal/gateway"
 	"github.com/Yarden-zamir/claude-proxy/internal/install"
 	"github.com/Yarden-zamir/claude-proxy/internal/service"
@@ -63,6 +65,10 @@ func main() {
 			log.Fatal(err)
 		}
 		if err := runner.Run(ctx); err != nil {
+			if errors.Is(err, service.ErrRestart) {
+				log.Print("a deploy replaced the gateway; exiting so its supervisor starts the new binary")
+				os.Exit(deploy.ExitRestart)
+			}
 			log.Fatal(err)
 		}
 		return
