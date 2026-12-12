@@ -112,16 +112,16 @@ func TestPlacementSurvivesReconnectAndInvalidStateCannotReplaceIt(t *testing.T) 
 	}
 }
 
-func TestPeerCardIDFindsAV3PeerByKind(t *testing.T) {
+func TestPeerCardIDFindsAV3PeerByCapability(t *testing.T) {
 	s := &Service{peers: []kitshn.Peer{
-		{CardID: "11111111-0000-4000-8000-000000000000", MachineID: "vps", Kind: "t3code-thread"},
-		{CardID: "8be8e13b-0000-4000-8000-000000000000", MachineID: "vps", Kind: kitshn.CardKind},
+		{CardID: "11111111-0000-4000-8000-000000000000", MachineID: "vps", Capabilities: []string{"external:t3"}},
+		{CardID: "8be8e13b-0000-4000-8000-000000000000", MachineID: "vps", Capabilities: []string{"actions", kitshn.Capability}},
 		{CardID: "claude-proxy-mac", MachineID: "mac"},
 	}}
 	for machine, want := range map[string]string{
 		"vps":   "8be8e13b-0000-4000-8000-000000000000",
-		"mac":   "claude-proxy-mac",
-		"other": kitshn.CardID("other"),
+		"mac":   "",
+		"other": "",
 	} {
 		if got := s.peerCardID(machine); got != want {
 			t.Errorf("peerCardID(%q) = %q, want %q", machine, got, want)

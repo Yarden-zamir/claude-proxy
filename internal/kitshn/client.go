@@ -1,4 +1,4 @@
-// Package kitshn speaks kitshn v3 (protocol 4.0.0) directly over the daemon's
+// Package kitshn speaks kitshn v3 (protocol 4.4.0) directly over the daemon's
 // local plugins.sock (newline-delimited JSON).
 package kitshn
 
@@ -18,7 +18,7 @@ import (
 )
 
 const Provider = "claude-proxy"
-const CardKind = "claude-proxy-endpoint"
+const Capability = "external:" + Provider
 
 var ErrDisconnected = errors.New("Kitshn plugin socket is disconnected")
 
@@ -31,11 +31,10 @@ var IdentityHeaders = []string{
 }
 
 type Peer struct {
-	CardID    string `json:"cardId"`
-	MachineID string `json:"machineId"`
-	Address   string `json:"address"`
-	// Kind is optional on the wire: a Worker from before it sends no kind.
-	Kind string `json:"kind"`
+	CardID       string   `json:"cardId"`
+	MachineID    string   `json:"machineId"`
+	Address      string   `json:"address"`
+	Capabilities []string `json:"capabilities"`
 }
 
 type Registration struct {
@@ -427,12 +426,6 @@ func (c *Client) Check(ctx context.Context, cardID string, headers map[string]st
 	return result, nil
 }
 
-// CardID is the card ID that a peer of kitshn 2 used. Kitshn v3 generates card IDs, so a client uses
-// this only when the reach list has no claude-proxy card for its preferred machine.
-func CardID(machineID string) string {
-	return "claude-proxy-" + machineID
-}
-
 // EndpointHostname derives the tunnel hostname for this machine from the kitshn server URL.
 func EndpointHostname(serverURL, machineID string) string {
 	parsed, err := url.Parse(serverURL)
@@ -447,19 +440,19 @@ func EndpointHostname(serverURL, machineID string) string {
 	return fmt.Sprintf("claude-proxy-%s.%s", machineID, zone)
 }
 
-// EndpointBody is the card body of this machine's claude-proxy card. hostname is "" when the machine does not publish.
-func EndpointBody(status, hostname string) map[string]any {
-	body := map[string]any{"title": "Claude proxy", "status": status}
+// EndpointConfig describes only the proxy capability. The owner controls the card name.
+func EndpointConfig(status, hostname string) map[string]any {
+	body := map[string]any{"status": status}
 	if hostname != "" {
 		body["address"] = hostname
 	}
 	return body
 }
 
-func (c *Client) setData(ctx context.Context, cardID string, data map[string]any) error {
+func (c *Client) setCapability(ctx context.Context, cardID string, data map[string]any) error {
 	_, err := c.Call(ctx, "call-op", map[string]any{
-		"op":    "card.set_data",
-		"input": map[string]any{"cardId": cardID, "data": data},
+		"op":    "card.set_capability",
+		"input": map[string]any{"cardId": cardID, "capability": Capability, "config": data},
 	})
 	return err
 }
@@ -475,13 +468,13 @@ func (c *Client) SetState(ctx context.Context, blob any) error {
 	return err
 }
 
-// EnsureCard writes body to this machine's card cardID, or creates the card when cardID is "" or kitshn
+// EnsureCard updates the capability on this machine or creates a private card when cardID is empty or kitshn
 // has no such card. It returns the card ID in use, which the caller persists before it calls Expose.
 // Every machine keeps one card, publishing or not: `claude-proxy.deploy` reaches a machine only through a card
-// of a claude-proxy kind placed on it.
+// with the proxy capability placed on it.
 func (c *Client) EnsureCard(ctx context.Context, cardID, machineID string, body map[string]any) (string, error) {
 	if cardID != "" {
-		err := c.setData(ctx, cardID, body)
+		err := c.setCapability(ctx, cardID, body)
 		if isNotFound(err) {
 			cardID = "" // The owner deleted the card: create a new one.
 		} else if err != nil {
@@ -489,10 +482,10 @@ func (c *Client) EnsureCard(ctx context.Context, cardID, machineID string, body 
 		}
 	}
 	if cardID == "" {
-		// A bare plugin call may create only a card of its own kind, in Private, on its own machine.
+		// A bare plugin call may create only a card with only its own capability, in Private, on its own machine.
 		raw, err := c.Call(ctx, "call-op", map[string]any{
 			"op":    "card.create",
-			"input": map[string]any{"kind": CardKind, "roomId": "private", "placeId": machineID, "body": body},
+			"input": map[string]any{"name": "Claude proxy", "roomId": "private", "placeId": machineID, "capabilities": map[string]any{Capability: body}},
 		})
 		if err != nil {
 			return "", err
