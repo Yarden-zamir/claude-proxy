@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -351,12 +352,11 @@ func decodeStateBlob(raw json.RawMessage) (placement.Parts, bool) {
 
 func (s *Service) peerCardID(preferredMachine string) string {
 	for _, peer := range s.peers {
-		// A kitshn v3 card has a generated ID and the kind CardKind; a kitshn 2 peer has no kind.
-		if peer.MachineID == preferredMachine && (peer.Kind == kitshn.CardKind || strings.HasPrefix(peer.CardID, "claude-proxy")) {
+		if peer.MachineID == preferredMachine && slices.Contains(peer.Capabilities, kitshn.Capability) {
 			return peer.CardID
 		}
 	}
-	return kitshn.CardID(preferredMachine)
+	return ""
 }
 
 func (s *Service) logOnce(line string) {
@@ -386,7 +386,7 @@ func (s *Service) report(ctx context.Context, client *kitshn.Client) error {
 			status = "stopped"
 		}
 	}
-	cardID, err := client.EnsureCard(requestContext, s.cardID, s.machineID, kitshn.EndpointBody(status, hostname))
+	cardID, err := client.EnsureCard(requestContext, s.cardID, s.machineID, kitshn.EndpointConfig(status, hostname))
 	if err != nil {
 		return errors.Join(withdrawErr, err)
 	}
@@ -507,7 +507,7 @@ func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, l
 		config.Mode, config.KeyFile = "guard", ""
 		handler, err = gateway.NewPublisher(config, filepath.Join(s.dataDir, "client-key"), s.access)
 	} else {
-		if state.Role == "client" && link != "" {
+		if cardID != "" {
 			config.LinkSocket, config.PreferredMachine, config.CardID, config.ProbeIntervalSeconds = link, state.PreferredMachine, cardID, state.ProbeIntervalSeconds
 		}
 		router, err = gateway.New(config)

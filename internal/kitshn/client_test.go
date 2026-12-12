@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -235,9 +236,9 @@ func fakeCards(t *testing.T, daemon net.Conn, cards map[string]bool) <-chan opRe
 			case "card.create":
 				cards["8be8e13b-0000-4000-8000-000000000001"] = true
 				reply["data"] = map[string]any{"cardId": "8be8e13b-0000-4000-8000-000000000001", "changeId": "c1"}
-			case "card.set_data":
+			case "card.set_capability":
 				if id, _ := request.Input["cardId"].(string); !cards[id] {
-					reply = map[string]any{"type": "reply", "id": request.ID, "ok": false, "error": "card.set_data: No card " + id + ".", "code": "not-found"}
+					reply = map[string]any{"type": "reply", "id": request.ID, "ok": false, "error": "card.set_capability: No card " + id + ".", "code": "not-found"}
 				}
 			}
 			_ = encoder.Encode(reply)
@@ -248,7 +249,7 @@ func fakeCards(t *testing.T, daemon net.Conn, cards map[string]bool) <-chan opRe
 
 // publish runs the publish steps of the service: EnsureCard, then Expose with the returned card ID.
 func publish(c *Client, cardID string) (string, error) {
-	body := EndpointBody("online", EndpointHostname("https://kit.example.com", "mac-1"))
+	body := EndpointConfig("online", EndpointHostname("https://kit.example.com", "mac-1"))
 	cardID, err := c.EnsureCard(context.Background(), cardID, "mac-1", body)
 	if err != nil {
 		return cardID, err
@@ -267,10 +268,11 @@ func TestPublishCreatesOneCardAndExposesItsGeneratedID(t *testing.T) {
 		t.Fatalf("first publish: card %q, error %v", cardID, err)
 	}
 	create := <-requests
-	if create.Op != "card.create" || create.Input["kind"] != CardKind || create.Input["roomId"] != "private" || create.Input["placeId"] != "mac-1" {
+	expectedConfig := map[string]any{"address": "claude-proxy-mac-1.example.com", "status": "online"}
+	if create.Op != "card.create" || create.Input["name"] != "Claude proxy" || !reflect.DeepEqual(create.Input["capabilities"], map[string]any{Capability: expectedConfig}) || create.Input["roomId"] != "private" || create.Input["placeId"] != "mac-1" {
 		t.Fatalf("card.create input does not match the v3 schema: %+v", create.Input)
 	}
-	for _, field := range []string{"id", "public"} {
+	for _, field := range []string{"id", "public", "kind", "body"} {
 		if _, ok := create.Input[field]; ok {
 			t.Fatalf("card.create sent %q, which v3 does not take", field)
 		}
@@ -284,7 +286,7 @@ func TestPublishCreatesOneCardAndExposesItsGeneratedID(t *testing.T) {
 		t.Fatalf("second publish: card %q, error %v", cardID, err)
 	}
 	set := <-requests
-	if set.Op != "card.set_data" || set.Input["cardId"] != created || set.Input["data"] == nil || set.Input["body"] != nil {
+	if set.Op != "card.set_capability" || set.Input["cardId"] != created || set.Input["capability"] != Capability || !reflect.DeepEqual(set.Input["config"], expectedConfig) || len(set.Input) != 3 {
 		t.Fatalf("second publish did not update the card with data: %+v", set)
 	}
 	if expose := <-requests; expose.Type != "expose" || expose.Exposures[0].CardID != created {
@@ -302,12 +304,12 @@ func TestPublishCreatesOneCardAndExposesItsGeneratedID(t *testing.T) {
 func TestPublishCreatesANewCardWhenTheOwnerDeletedTheOldOne(t *testing.T) {
 	c, daemon := pipeClient(t)
 	requests := fakeCards(t, daemon, map[string]bool{})
-	cardID, err := c.EnsureCard(context.Background(), "deleted-card", "mac-1", EndpointBody("client", ""))
+	cardID, err := c.EnsureCard(context.Background(), "deleted-card", "mac-1", EndpointConfig("client", ""))
 	if err != nil || cardID != "8be8e13b-0000-4000-8000-000000000001" {
 		t.Fatalf("publish: card %q, error %v", cardID, err)
 	}
-	if first, second := <-requests, <-requests; first.Op != "card.set_data" || second.Op != "card.create" {
-		t.Fatalf("expected set_data then create, got %s then %s", first.Op, second.Op)
+	if first, second := <-requests, <-requests; first.Op != "card.set_capability" || second.Op != "card.create" {
+		t.Fatalf("expected set_capability then create, got %s then %s", first.Op, second.Op)
 	}
 }
 

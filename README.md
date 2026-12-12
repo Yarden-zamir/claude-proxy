@@ -30,7 +30,7 @@ machine-specific entries to the recipe. Desired state contains no secrets and gr
 
 ## Routing and access
 
-- **Every machine** keeps one Kitshn card of the kind `claude-proxy-endpoint`, whatever its role. Its `status` is
+- **Every machine** keeps one Kitshn card with the `external:claude-proxy` capability, whatever its role. Its `status` is
   `online` while it publishes, else its role, or `stopped` when disabled. Kitshn generates the card ID on the first
   connect. The gateway keeps it in `<dataDir>/kitshn-card-id` and creates a new card only when Kitshn no longer has that
   card. Deploys reach the machine through this card.
@@ -38,9 +38,9 @@ machine-specific entries to the recipe. Desired state contains no secrets and gr
   Anthropic paths through the machine's card.
 - **Client:** local Claude clients authenticate to the loopback gateway using this machine's key in `x-api-key`. The
   gateway ignores and removes the caller's own claude.ai login in `Authorization`. After a successful `/v1/models`
-  probe, it prefers `http://link/<cardId>/…` (the `cardId` of the preferred machine's `claude-proxy-endpoint` peer from
-  `peers`/`reach-changed`, else `claude-proxy-<preferred-machine>`) through Kitshn's `link.sock`. It strips the local
-  application key before sending the request to the link. When the link is unavailable, it uses the local core.
+  probe, it prefers `http://link/<cardId>/…` (the `cardId` of the preferred machine's `external:claude-proxy` peer from
+  `peers`/`reach-changed`) through Kitshn's `link.sock`. It strips the local
+  application key before sending the request to the link. When the peer or link is unavailable, it uses the local core.
 - **Local:** the gateway uses only its local core.
 
 The gateway connects directly to the kitshn v3 daemon over `plugins.sock` (or `KITSHN_PLUGINS_SOCKET`). Registration
@@ -48,7 +48,7 @@ supplies the current link socket or Windows pipe and the peer reach list. Every 
 UID or Windows SID. Unix UID discovery follows Kitshn's `KITSHN_DAEMON_UID`, protected shared/runtime folder, and
 own-user precedence.
 
-Registration names kitshn protocol `4.0.0` (`Protocol` in `internal/kitshn/protocol.go`). The running daemon's
+Registration names kitshn protocol `4.4.0` (`Protocol` in `internal/kitshn/protocol.go`). The running daemon's
 answer decides: another minor logs one warning and continues, another major refuses and retries at the normal reconnect
 cadence. Update `Protocol` when a kitshn release changes the daemon protocol.
 
@@ -141,7 +141,7 @@ for publishing and automatic link discovery.
 Each push to `main` runs [`deploy.yml`](.github/workflows/deploy.yml): tests, a gateway build for `darwin-arm64`,
 `linux-amd64`, `linux-arm64` and `windows-amd64`, and the GitHub Release `v-<sha12>` with `SHA256SUMS.txt`, marked as
 the latest. Then the kitshn deploy workflow calls `claude-proxy.deploy` on each card in
-[`kitshn.config.ts`](kitshn.config.ts).
+[`kitshn.recipe.ts`](kitshn.recipe.ts).
 
 On each machine, the gateway:
 
@@ -156,7 +156,7 @@ On each machine, the gateway:
    failure, and the 5-minute watchdog) starts the new binary. On Windows the restart can take 1 to 5 minutes.
 
 The whole deploy has 8 minutes, so it ends before kitshn's 10-minute op timeout. Any failed check leaves the machine as
-it was. To roll back, set `release` to an older `v-<sha12>` tag in `kitshn.config.ts`, or move `<name>.previous` back by
+it was. To roll back, set `release` to an older `v-<sha12>` tag in `kitshn.recipe.ts`, or move `<name>.previous` back by
 hand. A restart ends open streams through the gateway: publishing streams on a `publish` machine, and local Claude
 streams on a `client` or `local` machine. Their callers retry.
 The deploy never touches CLIProxyAPI: the core stays under its own service and keeps its streams.
@@ -167,7 +167,7 @@ Setup, once:
   Contents access to that repository. Public releases need no token.
 - Install a build with `claude-proxy.deploy` on each machine with `-install`. An older gateway registers no op, so
   kitshn cannot reach it.
-- Add each machine's card ID from `<dataDir>/kitshn-card-id` to `kitshn.config.ts`, and give this repository `control`
+- Add each machine's card ID from `<dataDir>/kitshn-card-id` to `kitshn.recipe.ts`, and give this repository `control`
   on those cards. The first deploy asks the owner if it has no grant yet.
 
 Optional `placement` in an app's `config` (the machine fields above) replaces that machine's placement in Kitshn on each

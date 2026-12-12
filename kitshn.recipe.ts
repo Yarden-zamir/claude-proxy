@@ -1,9 +1,9 @@
 import { defineApps, plugin } from "kitshn";
 
 // One app per machine; an app key is lowercase letters and digits only. `card` is that machine's claude-proxy card
-// (kind `claude-proxy-endpoint`): the gateway creates it on its first connect, whatever its role, and keeps its ID in
+// (capability `external:claude-proxy`): the gateway creates it on its first connect, whatever its role, and keeps its ID in
 // `<data dir>/kitshn-card-id`. kitshn sends `claude-proxy.deploy` to the machine that the card is placed on. A `place`
-// card does not work: kitshn routes a plugin op only to a card of the plugin's own kinds.
+// card does not work: kitshn routes a plugin op only to a card with that plugin’s capability.
 //
 // `release` is "latest" (the release that the workflow just published) or a tag `v-<sha12>` to pin or roll back.
 // `placement` (optional) replaces that machine's kitshn placement on each deploy; leave it out to keep the map's.
