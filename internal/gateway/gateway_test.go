@@ -563,6 +563,12 @@ func TestPrimaryLinkFailuresSelectFallbackForTheNextRequestWithoutReplay(t *test
 					return
 				}
 				primaryPosts.Add(1)
+				// Drain the POST before closing the Unix connection. An unread body can reset
+				// the socket before the router sees the status under test.
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != "hello" {
+					t.Errorf("primary POST body = %q, error = %v", body, err)
+				}
 				w.WriteHeader(status)
 				_, _ = io.WriteString(w, "original primary error")
 			}))
