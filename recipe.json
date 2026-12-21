@@ -1,7 +1,7 @@
 {
   "version": 1,
   "core": {
-    "version": "8.0.48",
+    "version": "8.1.35",
     "executable": "bin/cli-proxy-api{suffix}",
     "config": "config.yaml",
     "arguments": ["-config", "{data}/config.yaml"]
