@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	recipe "github.com/Yarden-zamir/claude-proxy"
+	"github.com/Yarden-zamir/claude-proxy/internal/accounts"
 	"github.com/Yarden-zamir/claude-proxy/internal/coreconfig"
 	"github.com/Yarden-zamir/claude-proxy/internal/deploy"
 	"github.com/Yarden-zamir/claude-proxy/internal/gateway"
@@ -35,12 +37,34 @@ var errListenerStopped = errors.New("proxy listener stopped unexpectedly")
 var ErrRestart = errors.New("a deploy replaced the gateway binary")
 
 // ops are the ops that this plugin registers. `env` carries the release token, so an approval page hides it.
-var ops = []kitshn.OpSpec{{
-	Name:  deploy.OpName,
-	Mode:  "call",
-	Level: "control",
-	Ask:   &kitshn.OpAsk{Text: "Install a claude-proxy release on this machine and restart its gateway[, with {config}].", Secret: []string{"env"}},
-}}
+var ops = []kitshn.OpSpec{
+	{
+		Name:  deploy.OpName,
+		Mode:  "call",
+		Level: "control",
+		Ask:   &kitshn.OpAsk{Text: "Install a claude-proxy release on this machine and restart its gateway[, with {config}].", Secret: []string{"env"}},
+	},
+	{
+		Name:  accounts.LoginOp,
+		Mode:  "session",
+		Level: "control",
+		Ask:   &kitshn.OpAsk{Text: "Sign in to account slot {slotId} on this machine."},
+	},
+	{
+		Name:  accounts.LogoutOp,
+		Mode:  "call",
+		Level: "control",
+		Ask:   &kitshn.OpAsk{Text: "Remove the local account files for slot {slotId} on this machine."},
+	},
+}
+
+var pluginManifest = kitshn.Manifest{
+	Ops:         ops,
+	Issues:      accounts.ManifestIssues,
+	AuthOrigins: accounts.AuthOrigins,
+}
+
+const defaultIssuePollInterval = 60 * time.Second
 
 type cachedPlacement struct {
 	MachineID string          `json:"machineId"`
@@ -78,6 +102,15 @@ type Service struct {
 	transport  http.RoundTripper
 	deploying  atomic.Bool
 	restart    chan struct{}
+
+	// Managed local accounts & card-issue reporting (protocol 4.6+).
+	authDir       string
+	accountsStore *accounts.SlotStore
+	accountsMgr   *accounts.Manager
+	issueMonitor  *accounts.Monitor
+	issueInterval time.Duration
+	issueTrigger  chan struct{}
+	probeCore     func(ctx context.Context, port int) bool
 }
 
 func New(dataDir, kitshnCLI string) (*Service, error) {
@@ -100,9 +133,73 @@ func New(dataDir, kitshnCLI string) (*Service, error) {
 		return nil, err
 	}
 	core, _ := os.ReadFile(filepath.Join(dataDir, "config.yaml"))
+	authDir := coreconfig.AuthDir(core, dataDir)
+	coreBin := resolveCoreBin(dataDir)
+	configPath := filepath.Join(dataDir, "config.yaml")
 	// An unknown executable stays "", so a deploy refuses instead of replacing the wrong file.
 	executable, _ := os.Executable()
-	return &Service{dataDir: dataDir, kitshnCLI: kitshnCLI, instance: instance, cardID: cardID, clientPath: filepath.Join(home, ".claude", "settings.json"), corePort: coreconfig.Port(core), access: kitshn.NewAccess(), listen: net.Listen, serveError: make(chan error, 1), loggedOnce: map[string]bool{}, executable: executable, restart: make(chan struct{}, 1)}, nil
+	issueTrigger := make(chan struct{}, 1)
+	triggerIssues := func() {
+		select {
+		case issueTrigger <- struct{}{}:
+		default:
+		}
+	}
+	slotStore := accounts.NewSlotStore(dataDir)
+	accountsMgr := accounts.NewManager(dataDir, authDir, coreBin, configPath, slotStore, triggerIssues)
+	return &Service{
+		dataDir:       dataDir,
+		kitshnCLI:     kitshnCLI,
+		instance:      instance,
+		cardID:        cardID,
+		clientPath:    filepath.Join(home, ".claude", "settings.json"),
+		corePort:      coreconfig.Port(core),
+		access:        kitshn.NewAccess(),
+		listen:        net.Listen,
+		serveError:    make(chan error, 1),
+		loggedOnce:    map[string]bool{},
+		executable:    executable,
+		restart:       make(chan struct{}, 1),
+		authDir:       authDir,
+		accountsStore: slotStore,
+		accountsMgr:   accountsMgr,
+		issueMonitor:  accounts.NewMonitor(),
+		issueInterval: defaultIssuePollInterval,
+		issueTrigger:  issueTrigger,
+		probeCore:     probeLoopbackCore,
+	}, nil
+}
+
+func resolveCoreBin(dataDir string) string {
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	if manifest, err := recipe.Load(); err == nil {
+		if platform, ok := manifest.Platforms[runtime.GOOS]; ok {
+			suffix = platform.Suffix
+		}
+		if manifest.Core.Executable != "" {
+			rel := strings.ReplaceAll(manifest.Core.Executable, "{suffix}", suffix)
+			return filepath.Join(dataDir, filepath.FromSlash(rel))
+		}
+	}
+	return filepath.Join(dataDir, "bin", "cli-proxy-api"+suffix)
+}
+
+func probeLoopbackCore(ctx context.Context, port int) bool {
+	if port <= 0 || port > 65535 {
+		return true
+	}
+	var dialer net.Dialer
+	dialCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	conn, err := dialer.DialContext(dialCtx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 func loadInstance(dataDir string) (string, error) {
@@ -218,7 +315,7 @@ func (s *Service) connected(ctx context.Context) error {
 	defer client.Close()
 	defer s.access.Disconnect(client)
 	requestContext, cancel := context.WithTimeout(ctx, 10*time.Second)
-	registration, err := client.Register(requestContext, ops)
+	registration, err := client.RegisterManifest(requestContext, pluginManifest)
 	cancel()
 	if err != nil {
 		return err
@@ -247,6 +344,8 @@ drain:
 					parts = decoded
 					break drain
 				}
+			} else if event.Type == "grants-changed" {
+				s.access.Changed(client)
 			} else if event.Type == "reach-changed" {
 				s.peers = event.Peers
 			}
@@ -285,11 +384,19 @@ drain:
 		return err
 	}
 	link := registration.LinkSocket
+	reportIssues := s.startIssueReporter(ctx, client, kitshn.SpeaksAccounts(registration.Protocol))
 	if err := s.sync(ctx, client, parts, registration.MachineID, link); err != nil {
 		// Keep the authenticated session and last good placement. A bad shared
 		// value or transient report failure must not disconnect every machine.
 		log.Print("proxy placement update could not complete")
 	}
+	reportIssues(false)
+	pollInterval := s.issueInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultIssuePollInterval
+	}
+	issueTicker := time.NewTicker(pollInterval)
+	defer issueTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -301,6 +408,12 @@ drain:
 		case op := <-client.Ops():
 			// An op runs beside this loop, so a long download never holds back a revocation.
 			go s.handleOp(ctx, client, op, s.cardID, s.machineID, parts)
+		case session := <-client.Sessions():
+			go s.accountsMgr.HandleLoginSession(ctx, session, s.cardID)
+		case <-s.issueTrigger:
+			reportIssues(false)
+		case <-issueTicker.C:
+			reportIssues(false)
 		case <-client.Done():
 			if ctx.Err() != nil {
 				return nil
@@ -313,11 +426,13 @@ drain:
 			switch event.Type {
 			case "grants-changed":
 				s.access.Changed(client)
+				reportIssues(true)
 			case "reach-changed":
 				s.peers = event.Peers
 				if err := s.sync(ctx, client, parts, registration.MachineID, link); err != nil {
 					log.Print("proxy reach update could not complete")
 				}
+				reportIssues(false)
 			case "state":
 				decoded, ok := decodeStateBlob(event.Blob)
 				if !ok {
@@ -329,6 +444,7 @@ drain:
 				} else {
 					parts = decoded
 				}
+				reportIssues(false)
 			}
 		}
 	}
@@ -426,7 +542,12 @@ func (s *Service) handleOp(ctx context.Context, client *kitshn.Client, op kitshn
 }
 
 func (s *Service) runOp(ctx context.Context, client *kitshn.Client, op kitshn.Op, cardID, machineID string, parts placement.Parts) (any, bool, error) {
-	if op.Op != deploy.OpName {
+	switch op.Op {
+	case accounts.LogoutOp:
+		result, err := s.accountsMgr.HandleLogout(op.Input, op.CardID, cardID)
+		return result, false, err
+	case deploy.OpName:
+	default:
 		return nil, false, fmt.Errorf("claude-proxy has no op %s", op.Op)
 	}
 	if op.CardID == nil || cardID == "" || *op.CardID != cardID {
@@ -465,6 +586,111 @@ func (s *Service) runOp(ctx context.Context, client *kitshn.Client, op kitshn.Op
 
 func (s *Service) saveCardID(cardID string) error {
 	return writeAtomic(s.dataDir, cardIDFile, []byte(cardID+"\n"))
+}
+
+// The connection loop owns cardID and corePort. Only immutable snapshots
+// reach the reporter, so a slow probe or reply cannot block revocations.
+type issueTarget struct {
+	cardID string
+	port   int
+	grants uint64
+}
+
+func (s *Service) startIssueReporter(ctx context.Context, client *kitshn.Client, enabled bool) func(bool) {
+	if !enabled {
+		return func(bool) {}
+	}
+	updates := make(chan issueTarget, 1)
+	go func() {
+		var state issueReporter
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-client.Done():
+				return
+			case target := <-updates:
+				s.reportIssues(ctx, client, &state, target)
+			}
+		}
+	}()
+	var grants uint64
+	return func(changed bool) {
+		if changed {
+			grants++
+		}
+		if s.cardID == "" {
+			return
+		}
+		// One producer. Coalesce pending polls, retaining the latest grant generation.
+		select {
+		case <-updates:
+		default:
+		}
+		updates <- issueTarget{s.cardID, s.corePort, grants}
+	}
+}
+
+type issueReporter struct {
+	target     issueTarget
+	sent       bool
+	pluginOnly bool
+	last       []kitshn.CardIssue
+}
+
+func (s *Service) reportIssues(ctx context.Context, client *kitshn.Client, state *issueReporter, target issueTarget) {
+	if state.target.cardID != target.cardID {
+		*state = issueReporter{}
+	}
+	if state.target.grants != target.grants {
+		state.pluginOnly = false
+	}
+	state.target = target
+	bindings, err := s.accountsStore.Load()
+	if err != nil {
+		return // Preserve the last known report until bindings can be read again.
+	}
+	coreHealthy := target.port <= 0 || s.probeCore(ctx, target.port)
+	eval := s.issueMonitor.Evaluate(s.authDir, bindings, coreHealthy)
+	for {
+		desired := eval.WithAccounts
+		if state.pluginOnly {
+			desired = eval.PluginOnly
+		}
+		if state.sent && accounts.EqualIssues(state.last, desired) {
+			return
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := client.ReportCardIssues(reqCtx, target.cardID, desired)
+		cancel()
+		if err == nil {
+			state.sent = true
+			state.last = desired
+			return
+		}
+		var refused kitshn.RefusedError
+		if !state.pluginOnly && errors.As(err, &refused) && hasAccountIssue(desired) && isNoAccountsRefusal(refused.Reason) {
+			state.pluginOnly = true
+			continue
+		}
+		// A lost reply may have applied the replacement. Resend even if
+		// the next evaluation matches the previous acknowledged list.
+		state.sent = false
+		return
+	}
+}
+
+func hasAccountIssue(issues []kitshn.CardIssue) bool {
+	for _, issue := range issues {
+		if strings.HasPrefix(issue.Kind, "accounts.") {
+			return true
+		}
+	}
+	return false
+}
+
+func isNoAccountsRefusal(reason string) bool {
+	return strings.Contains(strings.ToLower(reason), "no accounts")
 }
 
 func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, link string) error {
@@ -510,7 +736,7 @@ func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, l
 		if cardID != "" {
 			config.LinkSocket, config.PreferredMachine, config.CardID, config.ProbeIntervalSeconds = link, state.PreferredMachine, cardID, state.ProbeIntervalSeconds
 		}
-		router, err = gateway.New(config)
+		router, err = gateway.NewWithAccess(config, s.access)
 		handler = router
 	}
 	if err != nil {

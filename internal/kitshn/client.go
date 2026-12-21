@@ -1,4 +1,4 @@
-// Package kitshn speaks kitshn v3 (protocol 4.4.0) directly over the daemon's
+// Package kitshn speaks kitshn v3 (protocol 4.8.0) directly over the daemon's
 // local plugins.sock (newline-delimited JSON).
 package kitshn
 
@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 )
 
 const Provider = "claude-proxy"
@@ -81,6 +83,53 @@ type OpAsk struct {
 	Secret []string `json:"secret,omitempty"`
 }
 
+// IssueDecl declares one custom `<plugin>.<kind>` Health issue in the plugin manifest (protocol 4.6+).
+type IssueDecl struct {
+	Kind            string `json:"kind"`
+	Label           string `json:"label"`
+	DefaultSeverity string `json:"defaultSeverity"`
+}
+
+// Manifest is the registration payload of an external plugin (`ExternalManifest` in protocol.ts).
+type Manifest struct {
+	Ops         []OpSpec
+	Issues      []IssueDecl
+	AuthOrigins []string
+}
+
+// CardIssue is one active issue reported for a card over `plugins.sock` `card-issue`.
+type CardIssue struct {
+	Kind      string `json:"kind"`
+	Severity  string `json:"severity"`
+	SlotID    string `json:"slotId,omitempty"`
+	Since     int64  `json:"since"`
+	ExpiresAt *int64 `json:"expiresAt,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+// MaxCardIssuesPerCard matches kitshn's CARD_ISSUE_MAX_PER_CARD.
+const MaxCardIssuesPerCard = 8
+
+// MaxCardIssueDetailRunes matches kitshn's CARD_ISSUE_DETAIL_MAX.
+const MaxCardIssueDetailRunes = 200
+
+// SanitizeIssueDetail strips control characters and clips to MaxCardIssueDetailRunes.
+func SanitizeIssueDetail(text string) string {
+	var b strings.Builder
+	count := 0
+	for _, r := range strings.TrimSpace(text) {
+		if unicode.IsControl(r) {
+			r = ' '
+		}
+		if count >= MaxCardIssueDetailRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // Caller is the verified member that called an op; the Worker checked its level before it sent the op.
 type Caller struct {
 	LeafID     string `json:"leafId"`
@@ -105,17 +154,20 @@ type writeRequest struct {
 }
 
 type Client struct {
-	input     io.WriteCloser
-	output    io.ReadCloser
-	stop      func()
-	done      chan struct{}
-	events    chan Event
-	ops       chan Op
-	writes    chan writeRequest
-	closeOnce sync.Once
-	sequence  atomic.Uint64
-	mu        sync.Mutex
-	pending   map[string]chan json.RawMessage
+	input        io.WriteCloser
+	output       io.ReadCloser
+	stop         func()
+	done         chan struct{}
+	events       chan Event
+	ops          chan Op
+	sessionOpens chan *SessionHandle
+	writes       chan writeRequest
+	closeOnce    sync.Once
+	sequence     atomic.Uint64
+	legacyDaemon atomic.Bool
+	mu           sync.Mutex
+	pending      map[string]chan json.RawMessage
+	sessions     map[int]*SessionHandle
 }
 
 // Start dials the kitshn daemon v3 plugin socket (KITSHN_PLUGINS_SOCKET or the
@@ -147,14 +199,16 @@ func StartAt(ctx context.Context, socketPath string) (*Client, error) {
 
 func newClient(input io.WriteCloser, output io.ReadCloser, stop func()) *Client {
 	client := &Client{
-		input:   input,
-		output:  output,
-		stop:    stop,
-		done:    make(chan struct{}),
-		events:  make(chan Event, 32),
-		ops:     make(chan Op, 8),
-		writes:  make(chan writeRequest, 64),
-		pending: make(map[string]chan json.RawMessage),
+		input:        input,
+		output:       output,
+		stop:         stop,
+		done:         make(chan struct{}),
+		events:       make(chan Event, 32),
+		ops:          make(chan Op, 8),
+		sessionOpens: make(chan *SessionHandle, 8),
+		writes:       make(chan writeRequest, 64),
+		pending:      make(map[string]chan json.RawMessage),
+		sessions:     make(map[int]*SessionHandle),
 	}
 	go client.read()
 	go client.write()
@@ -166,6 +220,49 @@ func (c *Client) Events() <-chan Event  { return c.events }
 
 // Ops yields the `op` frames of the daemon. Each one needs exactly one Reply.
 func (c *Client) Ops() <-chan Op { return c.ops }
+
+// Sessions yields each `session-open` opened by the daemon for a `session` op.
+func (c *Client) Sessions() <-chan *SessionHandle { return c.sessionOpens }
+
+func (c *Client) isClosed() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) removeSession(id int, handle *SessionHandle) {
+	c.mu.Lock()
+	if c.sessions[id] == handle {
+		delete(c.sessions, id)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) writeMessage(ctx context.Context, message map[string]any) error {
+	frame, err := json.Marshal(message)
+	if err != nil {
+		return errors.New("invalid Kitshn message")
+	}
+	written := make(chan error, 1)
+	select {
+	case c.writes <- writeRequest{ctx: ctx, frame: append(frame, '\n'), written: written}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return ErrDisconnected
+	}
+	select {
+	case err := <-written:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return ErrDisconnected
+	}
+}
 
 // Reply sends the `result` of an op and returns once the frame is written to the socket, so a caller can
 // restart the process right after it without losing the answer. A nil failure answers ok with data.
@@ -183,31 +280,18 @@ func (c *Client) Reply(ctx context.Context, id string, data any, failure error) 
 		}
 		message["error"] = text
 	}
-	frame, err := json.Marshal(message)
-	if err != nil {
-		return errors.New("invalid op result")
-	}
-	written := make(chan error, 1)
-	select {
-	case c.writes <- writeRequest{ctx, append(frame, '\n'), written}:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.done:
-		return ErrDisconnected
-	}
-	select {
-	case err := <-written:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.done:
-		return ErrDisconnected
-	}
+	return c.writeMessage(ctx, message)
 }
 
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
 		close(c.done)
+		c.mu.Lock()
+		for id, session := range c.sessions {
+			delete(c.sessions, id)
+			session.markClosed()
+		}
+		c.mu.Unlock()
 		if c.stop != nil {
 			c.stop()
 		}
@@ -329,6 +413,89 @@ func (c *Client) read() {
 					_ = c.Reply(context.Background(), op.ID, nil, errors.New("claude-proxy is busy with other ops; try again"))
 				}()
 			}
+		case "session-open":
+			var open struct {
+				Session int             `json:"session"`
+				Op      string          `json:"op"`
+				CardID  *string         `json:"cardId"`
+				Caller  Caller          `json:"caller"`
+				Input   json.RawMessage `json:"input"`
+			}
+			if json.Unmarshal(scanner.Bytes(), &open) != nil || open.Session <= 0 || open.Op == "" {
+				return
+			}
+			handle := &SessionHandle{
+				ID:       open.Session,
+				Op:       open.Op,
+				CardID:   open.CardID,
+				Caller:   open.Caller,
+				Input:    open.Input,
+				client:   c,
+				incoming: make(chan SessionFrame, 64),
+				done:     make(chan struct{}),
+			}
+			c.mu.Lock()
+			if c.sessions[open.Session] != nil || c.isClosed() {
+				c.mu.Unlock()
+				return
+			}
+			c.sessions[open.Session] = handle
+			c.mu.Unlock()
+			select {
+			case c.sessionOpens <- handle:
+			case <-c.done:
+				return
+			default:
+				go func() {
+					_ = handle.Close(context.Background(), "claude-proxy is busy with other sessions; try again")
+				}()
+			}
+		case "session-frame":
+			var msg struct {
+				Session int    `json:"session"`
+				Frame   string `json:"frame"`
+			}
+			if json.Unmarshal(scanner.Bytes(), &msg) != nil || msg.Session <= 0 {
+				return
+			}
+			raw, err := base64.StdEncoding.DecodeString(msg.Frame)
+			if err != nil {
+				return
+			}
+			decoded, err := DecodeFrame(raw)
+			if err != nil {
+				return
+			}
+			c.mu.Lock()
+			handle := c.sessions[msg.Session]
+			c.mu.Unlock()
+			if handle == nil {
+				continue
+			}
+			select {
+			case handle.incoming <- decoded:
+			case <-handle.done:
+			case <-c.done:
+				return
+			default:
+				go func() {
+					_ = handle.Close(context.Background(), "session input buffer overflow")
+				}()
+			}
+		case "session-close":
+			var msg struct {
+				Session int `json:"session"`
+			}
+			if json.Unmarshal(scanner.Bytes(), &msg) != nil {
+				return
+			}
+			c.mu.Lock()
+			handle := c.sessions[msg.Session]
+			delete(c.sessions, msg.Session)
+			c.mu.Unlock()
+			if handle != nil {
+				handle.markClosed()
+			}
 		case "state", "grants-changed", "reach-changed":
 			var event Event
 			if json.Unmarshal(scanner.Bytes(), &event) != nil {
@@ -348,6 +515,12 @@ func (c *Client) read() {
 // Register queries daemon status (for machineId and server) and registers the
 // claude-proxy plugin and its ops over plugins.sock.
 func (c *Client) Register(ctx context.Context, ops []OpSpec) (Registration, error) {
+	return c.RegisterManifest(ctx, Manifest{Ops: ops})
+}
+
+// RegisterManifest registers claude-proxy with its ops, and — on daemons speaking protocol 4.6+ — its declared
+// custom issue kinds and guided-login auth origins.
+func (c *Client) RegisterManifest(ctx context.Context, manifest Manifest) (Registration, error) {
 	statusRaw, err := c.Call(ctx, "status", nil)
 	if err != nil {
 		return Registration{}, err
@@ -360,16 +533,27 @@ func (c *Client) Register(ctx context.Context, ops []OpSpec) (Registration, erro
 	if json.Unmarshal(statusRaw, &status) != nil || status.MachineID == "" {
 		return Registration{}, errors.New("Kitshn daemon status missing machineId")
 	}
+	c.legacyDaemon.Store(!SpeaksAccounts(status.Protocol))
 	warning, err := matchDaemon(status.Protocol)
 	if err != nil {
 		return Registration{}, err
 	}
 
-	regRaw, err := c.Call(ctx, "register", map[string]any{
+	fields := map[string]any{
 		"plugin":  Provider,
 		"version": Protocol,
-		"ops":     append([]OpSpec{}, ops...),
-	})
+		"ops":     append([]OpSpec{}, manifest.Ops...),
+	}
+	// Protocol 4.6+ adds `issues` and `authOrigins` to `register` (older daemons reject excess properties).
+	if SpeaksAccounts(status.Protocol) {
+		if len(manifest.Issues) > 0 {
+			fields["issues"] = append([]IssueDecl{}, manifest.Issues...)
+		}
+		if len(manifest.AuthOrigins) > 0 {
+			fields["authOrigins"] = append([]string{}, manifest.AuthOrigins...)
+		}
+	}
+	regRaw, err := c.Call(ctx, "register", fields)
 	if err != nil {
 		return Registration{}, err
 	}
@@ -424,6 +608,57 @@ func (c *Client) Check(ctx context.Context, cardID string, headers map[string]st
 		return CheckResult{}, errors.New("Kitshn returned an unreadable check result")
 	}
 	return result, nil
+}
+
+// CheckAccountUse verifies an audience-bound attestation (`aud: accounts:<cardId>`) for `accounts.use.<slotID>`
+// locally against the daemon's leased `clientGrants` without calling the Worker.
+func (c *Client) CheckAccountUse(ctx context.Context, cardID, slotID, attest string) (CheckResult, error) {
+	if c.legacyDaemon.Load() || !ValidAccountSlotID(slotID) || attest == "" || len(attest) > maxAttestBytes {
+		return CheckResult{Allowed: false}, nil
+	}
+	raw, err := c.Call(ctx, "check", map[string]any{
+		"cardId":  cardID,
+		"headers": map[string]string{},
+		"level":   "use",
+		"op":      "accounts.use." + slotID,
+		"attest":  attest,
+	})
+	if err != nil {
+		return CheckResult{}, err
+	}
+	var result CheckResult
+	if json.Unmarshal(raw, &result) != nil {
+		return CheckResult{}, errors.New("Kitshn returned an unreadable check result")
+	}
+	return result, nil
+}
+
+// ReportCardIssues reports the full active issue list of cardID over `plugins.sock` `card-issue`.
+// Passing nil or an empty slice clears all issues reported by this plugin for cardID.
+func (c *Client) ReportCardIssues(ctx context.Context, cardID string, issues []CardIssue) error {
+	if cardID == "" {
+		return errors.New("card-issue requires a cardId")
+	}
+	clean := make([]CardIssue, 0, min(len(issues), MaxCardIssuesPerCard))
+	for _, issue := range issues {
+		if len(clean) >= MaxCardIssuesPerCard {
+			break
+		}
+		item := CardIssue{
+			Kind:      issue.Kind,
+			Severity:  issue.Severity,
+			SlotID:    issue.SlotID,
+			Since:     issue.Since,
+			ExpiresAt: issue.ExpiresAt,
+			Detail:    SanitizeIssueDetail(issue.Detail),
+		}
+		clean = append(clean, item)
+	}
+	_, err := c.Call(ctx, "card-issue", map[string]any{
+		"cardId": cardID,
+		"issues": clean,
+	})
+	return err
 }
 
 // EndpointHostname derives the tunnel hostname for this machine from the kitshn server URL.

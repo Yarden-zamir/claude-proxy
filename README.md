@@ -48,7 +48,7 @@ supplies the current link socket or Windows pipe and the peer reach list. Every 
 UID or Windows SID. Unix UID discovery follows Kitshn's `KITSHN_DAEMON_UID`, protected shared/runtime folder, and
 own-user precedence.
 
-Registration names kitshn protocol `4.4.0` (`Protocol` in `internal/kitshn/protocol.go`). The running daemon's
+Registration names kitshn protocol `4.8.0` (`Protocol` in `internal/kitshn/protocol.go`). The running daemon's
 answer decides: another minor logs one warning and continues, another major refuses and retries at the normal reconnect
 cadence. Update `Protocol` when a kitshn release changes the daemon protocol.
 
@@ -61,8 +61,7 @@ Publishing creates a card in the tray. The owner must place it and approve acces
 only the intended machine members. The installer does not create grants or move cards. If an old manual exposure
 already claims the service, remove that exposure before adopting the provider.
 
-Grant expiry, revocation, daemon disconnect and a silent daemon past its advertised `graceMs` cancel active
-publishing streams. Requests that may already have
+A denied recheck, daemon disconnect or the five-minute grant timeout cancels an active guarded stream. Requests that may already have
 reached a publisher are never automatically replayed locally. A sudden outage can fail a request before the next
 probe, and an interrupted stream must be retried by its caller. A failed socket open before any request is sent can
 fall back immediately. Link responses of 403, 502 or 503 select local fallback for the next request while preserving
@@ -174,7 +173,35 @@ Optional `placement` in an app's `config` (the machine fields above) replaces th
 deploy. Without it, the placement in Kitshn stays as it is. Shared settings such as `probeIntervalSeconds` stay in
 Kitshn.
 
-## Accounts and usage
+## Managed accounts
+
+On kitshn protocol 4.6 or later, add `accounts` to the machine’s `external:claude-proxy` card. Use
+`accounts.configure` with the `claude` slot (and any optional additional slots), `loginOp: "claude-proxy.login"` and
+`authOrigins` drawn from `https://claude.ai` and `https://auth.openai.com`. The map opens a guided Session for
+`accounts.login` (Claude callback or Codex device code). `accounts.logout` calls `claude-proxy.logout` and deletes
+local auth files while keeping the slot tracked as logged out. Both require control of the card. Sign-in also requires
+a fresh passkey.
+
+Use `claude` and `codex` for the unbound provider pools. Named slots such as `claude_work` track the files
+created or updated by their own logins in private `account-slots.json`. Pool logout leaves those files alone.
+The gateway skips symlinks in `auth-dir` and refuses a symlink as the directory itself. Before guided Claude sign-in, install the
+[loopback-patched helper](third_party/cliproxyapi/README.md) as the local `bin/cli-proxy-api` executable.
+
+A local caller can send `X-Kitshn-Attest` for audience `accounts:<cardId>` (with optional
+`X-Kitshn-Account-Slot: claude`). The router and publisher require a daemon `check` for
+`accounts.use.claude` at level `use` and refuse any non-`claude` slot header, because the gateway proxies Anthropic
+routes to the machine’s local Claude pool and cannot pin spend to a named or non-Claude account. A rejected attestation
+cannot fall back to a key or Cloudflare Access. Both gateways strip caller credentials and use the local core, even on
+a client with a preferred peer. Only grant `accounts.use.claude` to callers trusted to spend that machine’s Claude pool.
+
+The gateway checks local health every minute and after account changes. It sends changed `card-issue` lists
+for logged-out, expiring, stale or broken accounts and an unreachable core. Expired access tokens wait through
+a 10-minute grace window from first observation as `accounts.expiring` (warning) so background refresh after sleep does
+not page immediately, then escalate to `accounts.logged_out` (critical). Without `accounts` it reports
+`claude-proxy.pool_empty` for an empty Claude pool and retries account reporting when grants change. Health details
+omit filenames, email addresses and tokens.
+
+## Local sign-in and usage
 
 Authorize each subscription separately on every machine that needs independent fallback. Use the pinned,
 loopback-only interactive login helper described under [`third_party/`](third_party/cliproxyapi/README.md); account
