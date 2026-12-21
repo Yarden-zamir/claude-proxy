@@ -15,11 +15,19 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Yarden-zamir/claude-proxy/internal/kitshn"
 )
+
+type attestedAccess interface {
+	AuthorizeAttested(context.Context, http.Header) (kitshn.Grant, bool, error)
+	Watch(context.Context, kitshn.Grant, context.CancelFunc)
+}
 
 // Gateway never retries a request on another upstream once it may have left this machine.
 type Gateway struct {
 	config        Config
+	access        attestedAccess
 	local         *httputil.ReverseProxy
 	primary       *httputil.ReverseProxy
 	primaryClient *http.Client
@@ -30,10 +38,21 @@ type Gateway struct {
 }
 
 func New(c Config) (*Gateway, error) {
+	return NewWithAccess(c, nil)
+}
+
+// NewWithAccess builds a router Gateway that also accepts local callers presenting an
+// audience-bound kitshn attestation (`X-Kitshn-Attest`, verified against `accounts.use.<slotId>`).
+func NewWithAccess(c Config, access attestedAccess) (*Gateway, error) {
 	if c.Mode == "guard" {
 		return nil, errors.New("publishing requires the Kitshn provider guard")
 	}
-	return newGateway(c)
+	g, err := newGateway(c)
+	if err != nil {
+		return nil, err
+	}
+	g.access = access
+	return g, nil
 }
 
 func newGateway(c Config) (*Gateway, error) {
@@ -129,6 +148,8 @@ func stripUntrusted(headers http.Header) {
 		}
 	}
 	headers.Del("Cookie")
+	headers.Del(kitshn.AttestHeader)
+	headers.Del(kitshn.AccountSlotHeader)
 }
 
 func allowed(r *http.Request) bool {
@@ -176,11 +197,38 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Proxy authentication unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		if len(r.Header.Values(kitshn.AttestHeader)) > 0 {
+			if g.access == nil {
+				http.Error(w, "Proxy access unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			grant, present, err := g.access.AuthorizeAttested(r.Context(), r.Header)
+			if !present && err == nil {
+				err = kitshn.ErrAccessDenied
+			}
+			if err != nil {
+				status := http.StatusServiceUnavailable
+				if errors.Is(err, kitshn.ErrAccessDenied) {
+					status = http.StatusForbidden
+				}
+				http.Error(w, "Proxy access unavailable", status)
+				return
+			}
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			go g.access.Watch(ctx, grant, cancel)
+			r = r.Clone(ctx)
+			grant.StripIdentity(r.Header)
+			// A grant on this machine's card never authorizes spending a peer's pool.
+			r.Header.Del("Authorization")
+			r.Header.Set("X-Api-Key", key)
+			g.local.ServeHTTP(w, r)
+			return
+		}
 		if !validKey(key, r) {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
-		// Pass exactly one authenticated application key upstream, regardless of duplicate or alternate headers.
 		r.Header.Del("Authorization")
 		r.Header.Set("X-Api-Key", key)
 	}

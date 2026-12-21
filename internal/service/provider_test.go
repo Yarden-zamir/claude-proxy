@@ -17,6 +17,7 @@ import (
 
 	"github.com/Yarden-zamir/claude-proxy/internal/kitshn"
 	"github.com/Yarden-zamir/claude-proxy/internal/placement"
+	"github.com/Yarden-zamir/claude-proxy/internal/testsocket"
 )
 
 type pluginEvent struct {
@@ -45,7 +46,7 @@ type fakeDaemonConfig struct {
 
 func startFakeDaemon(t *testing.T, cfg fakeDaemonConfig) (string, <-chan pluginEvent) {
 	t.Helper()
-	ln, sockPath := listenFakePluginSocket(t)
+	ln, sockPath := testsocket.Listen(t)
 	t.Cleanup(func() { _ = ln.Close() })
 	events := make(chan pluginEvent, 64)
 	go func() {
@@ -200,6 +201,13 @@ func serveFakePluginConn(conn net.Conn, cfg fakeDaemonConfig, events chan<- plug
 					"rev":  "2",
 				})
 			}
+		case "card-issue":
+			_ = encoder.Encode(map[string]any{
+				"id":   request.ID,
+				"type": "reply",
+				"ok":   true,
+				"data": nil,
+			})
 		case "check":
 			allowed := request.Headers["cf-access-jwt-assertion"] == "synthetic-identity" && request.CardID == fakeCardID
 			var visitor any

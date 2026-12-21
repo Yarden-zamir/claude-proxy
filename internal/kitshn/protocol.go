@@ -7,7 +7,7 @@ import (
 )
 
 // Protocol is the V3_PROTOCOL of kitshn daemon v3 (packages/daemon/src/v3/protocol.ts).
-const Protocol = "4.4.0"
+const Protocol = "4.8.0"
 
 const updateProvider = "install a claude-proxy release that speaks kitshn protocol " + Protocol
 const updateKitshn = "upgrade the kitshn daemon to v3"
@@ -65,4 +65,11 @@ func matchDaemon(daemon string) (warning string, err error) {
 		return "", RefusedError{Reason: fmt.Sprintf("%s: the major versions differ, so claude-proxy refuses the kitshn daemon. Update %s: %s.", pair, older, update)}
 	}
 	return fmt.Sprintf("%s: %s ignores what it does not know. Update %s: %s.", pair, older, older, update), nil
+}
+
+// SpeaksAccounts reports whether the daemon protocol supports manifest `authOrigins`/`issues`,
+// `card-issue`, and audience-bound attested `check` (kitshn protocol 4.6.0 or later).
+func SpeaksAccounts(daemon string) bool {
+	version, ok := parseProtocol(daemon)
+	return ok && (version.major > 4 || (version.major == 4 && version.minor >= 6))
 }

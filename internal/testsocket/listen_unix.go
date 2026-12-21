@@ -1,6 +1,6 @@
 //go:build !windows
 
-package service
+package testsocket
 
 import (
 	"net"
@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func listenFakePluginSocket(t *testing.T) (net.Listener, string) {
+func Listen(t *testing.T) (net.Listener, string) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "cp-")
 	if err != nil {

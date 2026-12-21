@@ -14,7 +14,35 @@ var (
 	errStaleCheck   = errors.New("Kitshn grants changed during the check")
 )
 
-const grantTTL = 5 * time.Minute
+const (
+	grantTTL = 5 * time.Minute
+	// AttestHeader carries a kitshn audience-bound attestation (`aud: accounts:<cardId>`).
+	AttestHeader = "X-Kitshn-Attest"
+	// AccountSlotHeader optionally names which configured account slot an attested caller wants to spend.
+	AccountSlotHeader = "X-Kitshn-Account-Slot"
+	// DefaultAccountSlot is the default slot checked when an attested caller omits AccountSlotHeader.
+	DefaultAccountSlot = "claude"
+	maxAttestBytes     = 16 * 1024
+)
+
+// ValidAccountSlotID matches kitshn's ACCOUNT_SLOT_ID pattern `^[a-z][a-z0-9_]{0,39}$`.
+func ValidAccountSlotID(slotID string) bool {
+	if len(slotID) < 1 || len(slotID) > 40 {
+		return false
+	}
+	for i := 0; i < len(slotID); i++ {
+		c := slotID[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLower {
+			return false
+		}
+		if !isLower && !isDigit && c != '_' {
+			return false
+		}
+	}
+	return true
+}
 
 // Access delegates visitor verification to daemon v3 `check`. An identity header
 // authorizes the publishing endpoint only after a fresh check grants access on cardID.
@@ -33,12 +61,16 @@ type Grant struct {
 	version uint64
 	epoch   uint64
 	headers map[string]string
+	attest  string
+	slotID  string
 }
 
 func (g Grant) StripIdentity(headers http.Header) {
 	for name := range g.headers {
 		headers.Del(name)
 	}
+	headers.Del(AttestHeader)
+	headers.Del(AccountSlotHeader)
 }
 
 type accessSnapshot struct {
@@ -124,10 +156,10 @@ func (a *Access) Authorize(ctx context.Context, raw http.Header) (Grant, error) 
 	if len(headers) == 0 {
 		return Grant{}, ErrAccessDenied
 	}
-	return a.checkCurrent(ctx, snapshot, headers)
+	return a.checkCurrent(ctx, snapshot, Grant{headers: headers})
 }
 
-func (a *Access) checkCurrent(ctx context.Context, snapshot accessSnapshot, headers map[string]string) (Grant, error) {
+func (a *Access) checkCurrent(ctx context.Context, snapshot accessSnapshot, request Grant) (Grant, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	epoch := snapshot.epoch
@@ -138,7 +170,7 @@ func (a *Access) checkCurrent(ctx context.Context, snapshot accessSnapshot, head
 		if snapshot.epoch != epoch {
 			return Grant{}, ErrAccessDenied
 		}
-		grant, err := a.check(ctx, snapshot, headers)
+		grant, err := a.check(ctx, snapshot, request)
 		if contextErr := ctx.Err(); contextErr != nil {
 			return Grant{}, contextErr
 		}
@@ -150,13 +182,19 @@ func (a *Access) checkCurrent(ctx context.Context, snapshot accessSnapshot, head
 	return Grant{}, ErrAccessDenied
 }
 
-func (a *Access) check(ctx context.Context, snapshot accessSnapshot, headers map[string]string) (Grant, error) {
+func (a *Access) check(ctx context.Context, snapshot accessSnapshot, request Grant) (Grant, error) {
 	if snapshot.client == nil {
 		return Grant{}, ErrDisconnected
 	}
 	checkContext, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	result, err := snapshot.client.Check(checkContext, snapshot.cardID, headers)
+	var result CheckResult
+	var err error
+	if request.attest != "" {
+		result, err = snapshot.client.CheckAccountUse(checkContext, snapshot.cardID, request.slotID, request.attest)
+	} else {
+		result, err = snapshot.client.Check(checkContext, snapshot.cardID, request.headers)
+	}
 	if err != nil {
 		return Grant{}, err
 	}
@@ -167,11 +205,40 @@ func (a *Access) check(ctx context.Context, snapshot accessSnapshot, headers map
 	if current.version != snapshot.version {
 		return Grant{}, errStaleCheck
 	}
-	if !result.Allowed || result.Visitor == nil ||
+	if !result.Allowed || result.Visitor == nil || (request.attest != "" && result.Visitor.Verifier != "place") ||
 		(result.Visitor.Verifier != "place" && result.Visitor.Verifier != "person" && result.Visitor.Verifier != "token") {
 		return Grant{}, ErrAccessDenied
 	}
-	return Grant{time.Now().Add(grantTTL), snapshot.version, snapshot.epoch, headers}, nil
+	request.Until = time.Now().Add(grantTTL)
+	request.version, request.epoch = snapshot.version, snapshot.epoch
+	return request, nil
+}
+
+// AuthorizeAttested verifies an audience-bound kitshn attestation (`X-Kitshn-Attest`) against the daemon's local
+// leased `accounts.use.<slotId>` grants. It returns `(grant, true, nil)` when attested and allowed, `(zero, false, nil)`
+// when no `X-Kitshn-Attest` header is present, and `(zero, true, err)` when the header is present but invalid or refused.
+func (a *Access) AuthorizeAttested(ctx context.Context, raw http.Header) (Grant, bool, error) {
+	values := raw.Values(AttestHeader)
+	if len(values) == 0 {
+		return Grant{}, false, nil
+	}
+	if len(values) > 1 || values[0] == "" || len(values[0]) > maxAttestBytes {
+		return Grant{}, true, ErrAccessDenied
+	}
+	attest := values[0]
+	slotID := DefaultAccountSlot
+	slotValues := raw.Values(AccountSlotHeader)
+	if len(slotValues) > 1 {
+		return Grant{}, true, ErrAccessDenied
+	}
+	if len(slotValues) == 1 {
+		if !ValidAccountSlotID(slotValues[0]) {
+			return Grant{}, true, ErrAccessDenied
+		}
+		slotID = slotValues[0]
+	}
+	grant, err := a.checkCurrent(ctx, a.snapshot(), Grant{slotID: slotID, attest: attest})
+	return grant, true, err
 }
 
 // Watch ends an active response on expiry, lost grants, or any disconnect. A
@@ -185,7 +252,7 @@ func (a *Access) Watch(ctx context.Context, grant Grant, lost context.CancelFunc
 		}
 		if snapshot.version != grant.version {
 			checkContext, cancel := context.WithDeadline(ctx, grant.Until)
-			latest, err := a.checkCurrent(checkContext, snapshot, grant.headers)
+			latest, err := a.checkCurrent(checkContext, snapshot, grant)
 			cancel()
 			if err != nil {
 				lost()

@@ -39,7 +39,23 @@ func (p *Publisher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	grant, err := p.access.Authorize(r.Context(), r.Header)
+	var (
+		grant kitshn.Grant
+		err   error
+	)
+	if len(r.Header.Values(kitshn.AttestHeader)) > 0 {
+		if attester, ok := p.access.(attestedAccess); ok {
+			var present bool
+			grant, present, err = attester.AuthorizeAttested(r.Context(), r.Header)
+			if !present && err == nil {
+				err = kitshn.ErrAccessDenied
+			}
+		} else {
+			err = kitshn.ErrAccessDenied
+		}
+	} else {
+		grant, err = p.access.Authorize(r.Context(), r.Header)
+	}
 	if err != nil {
 		status := http.StatusServiceUnavailable
 		if errors.Is(err, kitshn.ErrAccessDenied) {
