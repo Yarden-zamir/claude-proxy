@@ -206,6 +206,7 @@ func unixTime(n int64) time.Time {
 type Monitor struct {
 	mu                sync.Mutex
 	since             map[string]int64
+	expiredSeen       map[string]time.Time
 	Now               func() time.Time
 	ExpiringThreshold time.Duration
 	ExpiredGrace      time.Duration
@@ -215,6 +216,7 @@ type Monitor struct {
 func NewMonitor() *Monitor {
 	return &Monitor{
 		since:             map[string]int64{},
+		expiredSeen:       map[string]time.Time{},
 		Now:               time.Now,
 		ExpiringThreshold: DefaultExpiringThreshold,
 		ExpiredGrace:      DefaultExpiredGrace,
@@ -261,6 +263,36 @@ func (m *Monitor) Evaluate(authDir string, bindings map[string]SlotBinding, core
 		byProvider[st.Provider] = append(byProvider[st.Provider], st)
 	}
 
+	// Track when each expired (file, expiry) pair was first observed so wake-from-sleep after an hours-long
+	// outage still gets the full ExpiredGrace window for CLIProxyAPI's refresher before paging critical.
+	m.mu.Lock()
+	if m.expiredSeen == nil {
+		m.expiredSeen = map[string]time.Time{}
+	}
+	activeExpired := map[string]bool{}
+	firstExpiredSeen := map[string]time.Time{}
+	if scanErr == nil {
+		for _, st := range statuses {
+			if st.Disabled || st.ExpiredAt == nil || st.ExpiredAt.After(nowTime) {
+				continue
+			}
+			key := expiredKey(st.FileName, *st.ExpiredAt)
+			activeExpired[key] = true
+			seen, ok := m.expiredSeen[key]
+			if !ok {
+				seen = nowTime
+				m.expiredSeen[key] = seen
+			}
+			firstExpiredSeen[key] = seen
+		}
+		for key := range m.expiredSeen {
+			if !activeExpired[key] {
+				delete(m.expiredSeen, key)
+			}
+		}
+	}
+	m.mu.Unlock()
+
 	slots := []string{ProviderClaude}
 	if len(byProvider[ProviderCodex]) > 0 {
 		slots = append(slots, ProviderCodex)
@@ -303,7 +335,7 @@ func (m *Monitor) Evaluate(authDir string, bindings map[string]SlotBinding, core
 			} else {
 				slotFiles = byProvider[provider]
 			}
-			slotIssues, slotAvailable := evaluateSlot(slotID, provider, slotFiles, missingBound, nowTime, expiringWindow, expiredGrace, staleWindow)
+			slotIssues, slotAvailable := evaluateSlot(slotID, provider, slotFiles, missingBound, nowTime, expiringWindow, expiredGrace, staleWindow, firstExpiredSeen)
 			withAccounts = append(withAccounts, slotIssues...)
 			if slotID == ProviderClaude && slotAvailable {
 				claudeReady = true
@@ -348,12 +380,17 @@ func (m *Monitor) Evaluate(authDir string, bindings map[string]SlotBinding, core
 	return Evaluation{WithAccounts: withAccounts, PluginOnly: pluginOnly}
 }
 
+func expiredKey(fileName string, expiredAt time.Time) string {
+	return fileName + "\x00" + strconv.FormatInt(expiredAt.UnixMilli(), 10)
+}
+
 func evaluateSlot(
 	slotID, provider string,
 	files []AuthFileStatus,
 	missingBound int,
 	now time.Time,
 	expiringWindow, expiredGrace, staleWindow time.Duration,
+	firstExpiredSeen map[string]time.Time,
 ) ([]kitshn.CardIssue, bool) {
 	total := len(files) + missingBound
 	if total == 0 {
@@ -380,7 +417,11 @@ func evaluateSlot(
 			continue
 		}
 		if file.ExpiredAt != nil && !file.ExpiredAt.After(now) {
-			if now.Sub(*file.ExpiredAt) <= expiredGrace {
+			anchor := *file.ExpiredAt
+			if seen, ok := firstExpiredSeen[expiredKey(file.FileName, *file.ExpiredAt)]; ok && seen.After(anchor) {
+				anchor = seen
+			}
+			if now.Sub(anchor) <= expiredGrace {
 				recentlyExpired++
 				ms := file.ExpiredAt.UnixMilli()
 				if latestRecentExpiry == nil || ms > *latestRecentExpiry {

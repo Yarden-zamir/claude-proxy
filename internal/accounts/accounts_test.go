@@ -40,19 +40,20 @@ func TestScanAndEvaluate(t *testing.T) {
 		name             string
 		files            []string
 		corrupt          int
+		advanceAfter     time.Duration
 		issues, fallback []string
 		wantExpiry       int64
 	}{
-		{"healthy", []string{healthy}, 0, nil, nil, 0},
-		{"empty", nil, 0, []string{"accounts.logged_out"}, []string{IssuePoolEmpty}, 0},
-		{"recently expired grace", []string{fmt.Sprintf(`{"type":"claude","expired":%d}`, recentlyExpired)}, 0, []string{"accounts.expiring"}, nil, recentlyExpired},
-		{"all expired", []string{hardExpired, hardExpired}, 0, []string{"accounts.logged_out"}, []string{IssuePoolEmpty}, 0},
-		{"partial", []string{healthy, hardExpired, `{"type":"claude","disabled":true}`}, 0, []string{"accounts.error"}, nil, 0},
-		{"expiring", []string{fmt.Sprintf(`{"provider":"anthropic","expired":%d}`, expiring)}, 0, []string{"accounts.expiring"}, nil, expiring},
-		{"stale", []string{`{"type":"claude","last_refresh":"2025-11-30T00:00:00Z"}`}, 0, []string{"accounts.stale"}, nil, 0},
-		{"corrupt", []string{healthy, "{synthetic-private-value"}, 1, []string{"accounts.error"}, nil, 0},
-		{"unrelated", []string{healthy, `{"type":"antigravity"}`}, 0, nil, nil, 0},
-		{"offline", []string{healthy}, 0, []string{IssueCoreUnreachable}, []string{IssueCoreUnreachable}, 0},
+		{"healthy", []string{healthy}, 0, 0, nil, nil, 0},
+		{"empty", nil, 0, 0, []string{"accounts.logged_out"}, []string{IssuePoolEmpty}, 0},
+		{"recently expired grace", []string{fmt.Sprintf(`{"type":"claude","expired":%d}`, recentlyExpired)}, 0, 0, []string{"accounts.expiring"}, nil, recentlyExpired},
+		{"all expired", []string{hardExpired, hardExpired}, 0, DefaultExpiredGrace + time.Minute, []string{"accounts.logged_out"}, []string{IssuePoolEmpty}, 0},
+		{"partial", []string{healthy, hardExpired, `{"type":"claude","disabled":true}`}, 0, DefaultExpiredGrace + time.Minute, []string{"accounts.error"}, nil, 0},
+		{"expiring", []string{fmt.Sprintf(`{"provider":"anthropic","expired":%d}`, expiring)}, 0, 0, []string{"accounts.expiring"}, nil, expiring},
+		{"stale", []string{`{"type":"claude","last_refresh":"2025-11-30T00:00:00Z"}`}, 0, 0, []string{"accounts.stale"}, nil, 0},
+		{"corrupt", []string{healthy, "{synthetic-private-value"}, 1, 0, []string{"accounts.error"}, nil, 0},
+		{"unrelated", []string{healthy, `{"type":"antigravity"}`}, 0, 0, nil, nil, 0},
+		{"offline", []string{healthy}, 0, 0, []string{IssueCoreUnreachable}, []string{IssueCoreUnreachable}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -68,8 +69,18 @@ func TestScanAndEvaluate(t *testing.T) {
 				t.Fatalf("statuses=%d corrupt=%d err=%v", len(statuses), corrupt, err)
 			}
 			m := NewMonitor()
-			m.Now = func() time.Time { return now }
+			cur := now
+			m.Now = func() time.Time { return cur }
 			result := m.Evaluate(dir, nil, tc.name != "offline")
+			if tc.advanceAfter > 0 {
+				cur = now.Add(tc.advanceAfter)
+				result = m.Evaluate(dir, nil, tc.name != "offline")
+			}
+			wantSince := cur.UnixMilli()
+			if tc.name == "partial" {
+				// disabled account was already broken on the initial observation at `now`.
+				wantSince = now.UnixMilli()
+			}
 			check := func(issues []kitshn.CardIssue, want []string) {
 				t.Helper()
 				var kinds []string
@@ -78,8 +89,8 @@ func TestScanAndEvaluate(t *testing.T) {
 					if strings.ContainsAny(issue.Detail, "@") || strings.Contains(issue.Detail, "synthetic-private-value") || strings.Contains(issue.Detail, ".json") {
 						t.Fatal("issue revealed local metadata")
 					}
-					if issue.Since != now.UnixMilli() {
-						t.Error("wrong first observation")
+					if issue.Since != wantSince {
+						t.Errorf("wrong first observation: got %d want %d", issue.Since, wantSince)
 					}
 					if issue.Kind == "accounts.expiring" && (issue.ExpiresAt == nil || *issue.ExpiresAt != tc.wantExpiry) {
 						t.Errorf("wrong expiry: got %v want %d", issue.ExpiresAt, tc.wantExpiry)
@@ -92,6 +103,44 @@ func TestScanAndEvaluate(t *testing.T) {
 			check(result.WithAccounts, tc.issues)
 			check(result.PluginOnly, tc.fallback)
 		})
+	}
+}
+
+func TestWakeFromSleepGraceAnchoredToFirstObservation(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	// Token expired 3 hours ago while the machine was asleep.
+	expired3h := now.Add(-3 * time.Hour).UnixMilli()
+	writeFixture(t, dir, "claude.json", fmt.Sprintf(`{"type":"claude","expired":%d}`, expired3h))
+
+	m := NewMonitor()
+	cur := now
+	m.Now = func() time.Time { return cur }
+
+	// First poll after wake must report a warning, not an un-debounced critical page.
+	first := m.Evaluate(dir, nil, true)
+	if len(first.WithAccounts) != 1 || first.WithAccounts[0].Kind != "accounts.expiring" || first.WithAccounts[0].Severity != "warning" {
+		t.Fatalf("expected warning on first post-sleep observation, got %+v", first.WithAccounts)
+	}
+	if len(first.PluginOnly) != 0 {
+		t.Fatalf("expected no critical pool_empty during post-sleep grace, got %+v", first.PluginOnly)
+	}
+
+	// Still inside the 10-minute grace window after 9 minutes.
+	cur = now.Add(9 * time.Minute)
+	mid := m.Evaluate(dir, nil, true)
+	if len(mid.WithAccounts) != 1 || mid.WithAccounts[0].Kind != "accounts.expiring" {
+		t.Fatalf("expected warning while inside grace window, got %+v", mid.WithAccounts)
+	}
+
+	// Escalate to critical after grace elapses without CLIProxyAPI refreshing the token.
+	cur = now.Add(11 * time.Minute)
+	after := m.Evaluate(dir, nil, true)
+	if len(after.WithAccounts) != 1 || after.WithAccounts[0].Kind != "accounts.logged_out" || after.WithAccounts[0].Severity != "critical" {
+		t.Fatalf("expected critical logged_out after grace, got %+v", after.WithAccounts)
+	}
+	if len(after.PluginOnly) != 1 || after.PluginOnly[0].Kind != IssuePoolEmpty {
+		t.Fatalf("expected pool_empty after grace, got %+v", after.PluginOnly)
 	}
 }
 

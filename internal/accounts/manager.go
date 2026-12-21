@@ -113,10 +113,9 @@ type slotInput struct {
 
 // HandleLoginSession drives a guided remote OAuth login over a kitshn Session (stream 0 NDJSON).
 func (m *Manager) HandleLoginSession(ctx context.Context, session *kitshn.SessionHandle, expectedCardID string) {
-	var closeErr string
 	defer func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = session.Close(closeCtx, closeErr)
+		_ = session.Close(closeCtx, "")
 		cancel()
 	}()
 
@@ -265,13 +264,13 @@ func (m *Manager) HandleLoginSession(ctx context.Context, session *kitshn.Sessio
 		if strings.Contains(lower, "authentication successful") || strings.Contains(lower, "login successful") {
 			sawSuccess = true
 		}
-		if strings.Contains(lower, "authentication failed") ||
+		if sawFailure == "" && (strings.Contains(lower, "authentication failed") ||
 			strings.Contains(lower, "login failed") ||
 			strings.Contains(lower, "already in use") ||
 			(strings.Contains(lower, "port ") && strings.Contains(lower, "in use")) ||
 			strings.Contains(lower, "timed out") ||
 			strings.Contains(lower, "timeout waiting") ||
-			strings.Contains(lower, "state mismatch") {
+			strings.Contains(lower, "state mismatch")) {
 			sawFailure = sanitizeLoginError(line)
 		}
 
@@ -320,16 +319,16 @@ func (m *Manager) HandleLoginSession(ctx context.Context, session *kitshn.Sessio
 	// CLIProxyAPI can exit zero on failure. A log message alone proves no
 	// durable effect, and a background refresh alone proves no login.
 	newValid, updatedValid, allNew := diffAuthFiles(m.AuthDir, provider, before)
-	cleanupNewFiles := func() {
-		for _, name := range allNew {
-			if !validAuthFileName(name) {
-				continue
-			}
-			full := filepath.Join(m.AuthDir, name)
-			info, err := os.Lstat(full)
-			if err == nil && info.Mode().IsRegular() {
-				_ = os.Remove(full)
-			}
+	// Clean up a newly landed file only when attribution is unambiguous (exactly one new file);
+	// if multiple new files appeared concurrently, leave them alone rather than deleting an unrelated sign-in.
+	cleanupNewFile := func() {
+		if len(allNew) != 1 || !validAuthFileName(allNew[0]) {
+			return
+		}
+		full := filepath.Join(m.AuthDir, allNew[0])
+		info, err := os.Lstat(full)
+		if err == nil && info.Mode().IsRegular() {
+			_ = os.Remove(full)
 		}
 	}
 	var changedFile string
@@ -340,13 +339,13 @@ func (m *Manager) HandleLoginSession(ctx context.Context, session *kitshn.Sessio
 	}
 
 	if cancelledByUser || ctx.Err() != nil {
-		cleanupNewFiles()
+		cleanupNewFile()
 		fail("sign-in was cancelled")
 		return
 	}
 	if waitErr == nil && sentStep && (sawSuccess || len(newValid) == 1) && sawFailure == "" && changedFile != "" {
 		if err := m.Store.Bind(input.SlotID, provider, changedFile); err != nil {
-			cleanupNewFiles()
+			cleanupNewFile()
 			fail("local sign-in completed but the account slot could not be saved")
 			return
 		}
@@ -360,7 +359,7 @@ func (m *Manager) HandleLoginSession(ctx context.Context, session *kitshn.Sessio
 		return
 	}
 
-	cleanupNewFiles()
+	cleanupNewFile()
 	if sawFailure != "" {
 		fail(sawFailure)
 		return

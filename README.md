@@ -195,10 +195,11 @@ cannot fall back to a key or Cloudflare Access. Both gateways strip caller crede
 a client with a preferred peer. Only grant `accounts.use.claude` to callers trusted to spend that machine’s Claude pool.
 
 The gateway checks local health every minute and after account changes. It sends changed `card-issue` lists
-for logged-out, expiring, stale or broken accounts and an unreachable core. Recently expired access tokens wait through
-a 10-minute grace window as `accounts.expiring` (warning) so background refresh after sleep does not page immediately,
-then escalate to `accounts.logged_out` (critical). Without `accounts` it reports `claude-proxy.pool_empty` for an empty
-Claude pool and retries account reporting when grants change. Health details omit filenames, email addresses and tokens.
+for logged-out, expiring, stale or broken accounts and an unreachable core. Expired access tokens wait through
+a 10-minute grace window from first observation as `accounts.expiring` (warning) so background refresh after sleep does
+not page immediately, then escalate to `accounts.logged_out` (critical). Without `accounts` it reports
+`claude-proxy.pool_empty` for an empty Claude pool and retries account reporting when grants change. Health details
+omit filenames, email addresses and tokens.
 
 ## Local sign-in and usage
 

@@ -690,8 +690,7 @@ func hasAccountIssue(issues []kitshn.CardIssue) bool {
 }
 
 func isNoAccountsRefusal(reason string) bool {
-	lower := strings.ToLower(reason)
-	return strings.Contains(lower, "keeps no accounts") || strings.Contains(lower, "no accounts")
+	return strings.Contains(strings.ToLower(reason), "no accounts")
 }
 
 func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, link string) error {
