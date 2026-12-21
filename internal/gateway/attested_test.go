@@ -35,7 +35,7 @@ func attestedDaemon(t *testing.T) (*kitshn.Access, func()) {
 			if req.Type != "check" || req.CardID != "test-card" || req.Level != "use" || req.Headers == nil || len(req.Headers) > 0 {
 				t.Error("wrong attested check or leaked caller headers")
 			}
-			allowed := !revoked.Load() && ((req.Attest == "default" && req.Op == "accounts.use.claude") || (req.Attest == "named" && req.Op == "accounts.use.claude_work"))
+			allowed := !revoked.Load() && req.Attest == "default" && req.Op == "accounts.use.claude"
 			result := kitshn.CheckResult{Allowed: allowed, Visitor: &kitshn.Visitor{Verifier: "place"}}
 			if enc.Encode(map[string]any{"type": "reply", "id": req.ID, "ok": true, "data": result}) != nil {
 				return
@@ -87,7 +87,7 @@ func TestAttestedGateway(t *testing.T) {
 			server := httptest.NewServer(handler)
 			defer server.Close()
 			client := http.Client{Timeout: 4 * time.Second}
-			call := func(path, token string, mixed bool, want int) *http.Response {
+			call := func(path, token, slot string, mixed bool, want int) *http.Response {
 				t.Helper()
 				method := http.MethodGet
 				if path == "/v1/messages" {
@@ -95,15 +95,15 @@ func TestAttestedGateway(t *testing.T) {
 				}
 				req, _ := http.NewRequest(method, server.URL+path, nil)
 				req.Header.Set(kitshn.AttestHeader, token)
-				if token == "named" {
-					req.Header.Set(kitshn.AccountSlotHeader, "claude_work")
+				if slot != "" {
+					req.Header.Set(kitshn.AccountSlotHeader, slot)
 				}
 				if mixed {
 					req.Header.Set("Cf-Access-Jwt-Assertion", "accepted-by-daemon")
 					req.Header.Set("Cookie", "fixture=private")
 					req.Header.Set("Authorization", "Bearer "+syntheticKey)
 					req.Header.Set("X-Api-Key", syntheticKey)
-					if token == "named" {
+					if slot != "" {
 						req.Header.Add("X-Api-Key", "extraneous")
 					}
 				}
@@ -119,20 +119,23 @@ func TestAttestedGateway(t *testing.T) {
 			}
 			for _, path := range []string{"/", "/v1/messages"} {
 				for _, bad := range []string{"invalid", ""} {
-					call(path, bad, true, 403).Body.Close()
+					call(path, bad, "", true, 403).Body.Close()
+				}
+				for _, badSlot := range []string{"codex", "claude_work"} {
+					call(path, "default", badSlot, true, 403).Body.Close()
 				}
 			}
-			call("/v0/management/auth-files", "default", false, 404).Body.Close()
+			call("/v0/management/auth-files", "default", "", false, 404).Body.Close()
 			if calls.Load() != 0 {
 				t.Fatal("refusal reached core")
 			}
-			call("/", "default", false, 200).Body.Close()
+			call("/", "default", "", false, 200).Body.Close()
 			if mode == "guard" && calls.Load() != 0 {
 				t.Fatal("guard health reached core")
 			}
-			call("/v1/models", "default", false, 200).Body.Close()
+			call("/v1/models", "default", "", false, 200).Body.Close()
 			before := calls.Load()
-			res := call("/v1/messages", "named", true, 200)
+			res := call("/v1/messages", "default", "claude", true, 200)
 			defer res.Body.Close()
 			first := make([]byte, 5)
 			if _, err := io.ReadFull(res.Body, first); err != nil || string(first) != "first" {
@@ -148,6 +151,54 @@ func TestAttestedGateway(t *testing.T) {
 				t.Fatal("revoked request replayed")
 			}
 		})
+	}
+}
+
+func TestRouterAttestedStaysLocalWithHealthyPeer(t *testing.T) {
+	access, _ := attestedDaemon(t)
+	var peerPosts, localPosts atomic.Int32
+	socket := unixServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			peerPosts.Add(1)
+		}
+		_, _ = io.WriteString(w, "peer")
+	}))
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			localPosts.Add(1)
+		}
+		_, _ = io.WriteString(w, "local")
+	}))
+	defer local.Close()
+
+	g, err := NewWithAccess(Config{
+		Mode:             "router",
+		Listen:           "127.0.0.1:0",
+		LocalURL:         local.URL,
+		KeyFile:          keyFile(t),
+		LinkSocket:       socket,
+		PreferredMachine: "publisher-123",
+	}, access)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Probe(context.Background())
+	if !g.primaryHealthy() {
+		t.Fatal("probe did not mark peer healthy")
+	}
+	router := httptest.NewServer(g)
+	defer router.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, router.URL+"/v1/messages", nil)
+	req.Header.Set(kitshn.AttestHeader, "default")
+	res, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusOK || string(body) != "local" || localPosts.Load() != 1 || peerPosts.Load() != 0 {
+		t.Fatalf("attested router did not stay local: status=%d body=%q local=%d peer=%d", res.StatusCode, body, localPosts.Load(), peerPosts.Load())
 	}
 }
 

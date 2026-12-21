@@ -34,22 +34,25 @@ const healthy = `{"type":"claude","email":"example@example.invalid","access_toke
 func TestScanAndEvaluate(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	expiring := now.Add(time.Hour).UnixMilli()
-	expired := fmt.Sprintf(`{"type":"claude","expired":%d}`, now.Unix())
+	recentlyExpired := now.Add(-30 * time.Second).UnixMilli()
+	hardExpired := fmt.Sprintf(`{"type":"claude","expired":%d}`, now.Add(-15*time.Minute).Unix())
 	for _, tc := range []struct {
 		name             string
 		files            []string
 		corrupt          int
 		issues, fallback []string
+		wantExpiry       int64
 	}{
-		{"healthy", []string{healthy}, 0, nil, nil},
-		{"empty", nil, 0, []string{"accounts.logged_out"}, []string{IssuePoolEmpty}},
-		{"all expired", []string{expired, expired}, 0, []string{"accounts.logged_out"}, []string{IssuePoolEmpty}},
-		{"partial", []string{healthy, expired, `{"type":"claude","disabled":true}`}, 0, []string{"accounts.error"}, nil},
-		{"expiring", []string{fmt.Sprintf(`{"provider":"anthropic","expired":%d}`, expiring)}, 0, []string{"accounts.expiring"}, nil},
-		{"stale", []string{`{"type":"claude","last_refresh":"2025-11-30T00:00:00Z"}`}, 0, []string{"accounts.stale"}, nil},
-		{"corrupt", []string{healthy, "{synthetic-private-value"}, 1, []string{"accounts.error"}, nil},
-		{"unrelated", []string{healthy, `{"type":"antigravity"}`}, 0, nil, nil},
-		{"offline", []string{healthy}, 0, []string{IssueCoreUnreachable}, []string{IssueCoreUnreachable}},
+		{"healthy", []string{healthy}, 0, nil, nil, 0},
+		{"empty", nil, 0, []string{"accounts.logged_out"}, []string{IssuePoolEmpty}, 0},
+		{"recently expired grace", []string{fmt.Sprintf(`{"type":"claude","expired":%d}`, recentlyExpired)}, 0, []string{"accounts.expiring"}, nil, recentlyExpired},
+		{"all expired", []string{hardExpired, hardExpired}, 0, []string{"accounts.logged_out"}, []string{IssuePoolEmpty}, 0},
+		{"partial", []string{healthy, hardExpired, `{"type":"claude","disabled":true}`}, 0, []string{"accounts.error"}, nil, 0},
+		{"expiring", []string{fmt.Sprintf(`{"provider":"anthropic","expired":%d}`, expiring)}, 0, []string{"accounts.expiring"}, nil, expiring},
+		{"stale", []string{`{"type":"claude","last_refresh":"2025-11-30T00:00:00Z"}`}, 0, []string{"accounts.stale"}, nil, 0},
+		{"corrupt", []string{healthy, "{synthetic-private-value"}, 1, []string{"accounts.error"}, nil, 0},
+		{"unrelated", []string{healthy, `{"type":"antigravity"}`}, 0, nil, nil, 0},
+		{"offline", []string{healthy}, 0, []string{IssueCoreUnreachable}, []string{IssueCoreUnreachable}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -78,8 +81,8 @@ func TestScanAndEvaluate(t *testing.T) {
 					if issue.Since != now.UnixMilli() {
 						t.Error("wrong first observation")
 					}
-					if issue.Kind == "accounts.expiring" && (issue.ExpiresAt == nil || *issue.ExpiresAt != expiring) {
-						t.Error("wrong expiry")
+					if issue.Kind == "accounts.expiring" && (issue.ExpiresAt == nil || *issue.ExpiresAt != tc.wantExpiry) {
+						t.Errorf("wrong expiry: got %v want %d", issue.ExpiresAt, tc.wantExpiry)
 					}
 				}
 				if !slices.Equal(kinds, want) {
@@ -161,18 +164,40 @@ func TestLogoutIsolatedAndRepeatable(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(m.AuthDir, "work.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("named file remains")
 	}
-	if bindings, err := m.Store.Load(); err != nil || len(bindings) != 0 {
-		t.Fatal("binding remains")
+	bindings, err := m.Store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := bindings["claude_work"]; !ok || len(got.Files) != 0 {
+		t.Fatalf("logged-out named slot must stay tracked with empty files, got %+v", bindings)
+	}
+	// Logged-out named slot and logged-out codex pool must report accounts.logged_out, never Ready.
+	logout(t, m, "codex", 1)
+	bindings, err = m.Store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eval := NewMonitor().Evaluate(m.AuthDir, bindings, true)
+	loggedOutSlots := map[string]bool{}
+	for _, issue := range eval.WithAccounts {
+		if issue.Kind == "accounts.logged_out" && issue.Severity == "critical" {
+			loggedOutSlots[issue.SlotID] = true
+		}
+	}
+	for _, slot := range []string{"claude_work", "claude_unknown", "codex"} {
+		if !loggedOutSlots[slot] {
+			t.Fatalf("signed-out slot %q did not report accounts.logged_out: %+v", slot, eval.WithAccounts)
+		}
 	}
 	writeFixture(t, m.AuthDir, "other.json", healthy)
 	if err := m.Store.Bind("claude_other", "claude", "other.json"); err != nil {
 		t.Fatal(err)
 	}
 	logout(t, m, "claude", 2)
-	if len(changes) != 4 {
+	if len(changes) != 5 {
 		t.Fatal("missing change notification")
 	}
-	if got, _, err := ScanAuthDir(m.AuthDir); err != nil || len(got) != 2 || got[0].FileName != "codex.json" || got[1].FileName != "other.json" {
+	if got, _, err := ScanAuthDir(m.AuthDir); err != nil || len(got) != 1 || got[0].FileName != "other.json" {
 		t.Fatal("pool logout affected independent slots")
 	}
 }
@@ -493,7 +518,55 @@ func TestAmbiguousLoginCannotBindBackgroundRefresh(t *testing.T) {
 	dir := t.TempDir()
 	writeFixture(t, dir, "a.json", healthy)
 	writeFixture(t, dir, "b.json", healthy)
-	if got := findUpdatedAuthFile(dir, "claude", nil); got != "" {
-		t.Fatal("selected an arbitrary changed auth file")
+	if newValid, updatedValid, _ := diffAuthFiles(dir, "claude", nil); len(newValid) != 2 || len(updatedValid) != 0 {
+		t.Fatalf("expected 2 ambiguous new files, got new=%v updated=%v", newValid, updatedValid)
 	}
+
+	// A concurrent background refresh of an existing file must not obscure one newly created login file.
+	before := map[string]fileSnapshot{
+		"a.json": {modTime: time.Now().Add(-time.Hour), size: 1},
+	}
+	newValid, updatedValid, allNew := diffAuthFiles(dir, "claude", before)
+	if !slices.Equal(newValid, []string{"b.json"}) || !slices.Equal(updatedValid, []string{"a.json"}) || !slices.Equal(allNew, []string{"b.json"}) {
+		t.Fatalf("unexpected diff: new=%v updated=%v allNew=%v", newValid, updatedValid, allNew)
+	}
+}
+
+func TestFailedBindAndStreamEOFBehavior(t *testing.T) {
+	// ChannelClose (stdin EOF) must not cancel a codex device-code login.
+	t.Run("stdin EOF does not cancel", func(t *testing.T) {
+		m, _ := newManager(t)
+		p := startLoginPeer(t, m, "codex")
+		p.open(1, "test-card", "codex")
+		if step := p.read(1, kitshn.ChannelStdout); step["kind"] != "device_code" {
+			t.Fatalf("expected device_code, got %+v", step)
+		}
+		p.send(map[string]any{"type": "session-frame", "session": 1, "frame": kitshn.EncodeFrame(kitshn.ChannelClose, 0, nil)})
+		p.finish(1, "")
+	})
+
+	// If Bind fails after a new file lands for a named slot, the newly created file is cleaned up so it
+	// never silently leaks into the unbound claude pool.
+	t.Run("failed bind removes newly created file", func(t *testing.T) {
+		m, _ := newManager(t)
+		if err := os.MkdirAll(m.AuthDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		existing := writeFixture(t, m.AuthDir, "existing.json", healthy)
+		p := startLoginPeer(t, m, "claude")
+		p.open(1, "test-card", "claude_work")
+		if step := p.read(1, kitshn.ChannelStdout); step["kind"] != "pkce_redirect" {
+			t.Fatalf("expected pkce_redirect, got %+v", step)
+		}
+		// Corrupt slotStoreFile while login is in flight so Bind fails after the helper writes account.json.
+		writeFixture(t, m.DataDir, slotStoreFile, "{")
+		p.stdin(`{"kind":"callback","value":"http://localhost:54545/callback?code=callback-code&state=fixture"}` + "\n")
+		p.finish(1, "could not be saved")
+		if _, err := os.Stat(filepath.Join(m.AuthDir, "account.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("newly created orphan file was not cleaned up after Bind failure")
+		}
+		if _, err := os.Stat(existing); err != nil {
+			t.Fatal("pre-existing auth file was unexpectedly removed")
+		}
+	})
 }

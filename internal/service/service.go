@@ -669,7 +669,7 @@ func (s *Service) reportIssues(ctx context.Context, client *kitshn.Client, state
 			return
 		}
 		var refused kitshn.RefusedError
-		if !state.pluginOnly && errors.As(err, &refused) && strings.Contains(refused.Reason, "keeps no accounts") {
+		if !state.pluginOnly && errors.As(err, &refused) && hasAccountIssue(desired) && isNoAccountsRefusal(refused.Reason) {
 			state.pluginOnly = true
 			continue
 		}
@@ -678,6 +678,20 @@ func (s *Service) reportIssues(ctx context.Context, client *kitshn.Client, state
 		state.sent = false
 		return
 	}
+}
+
+func hasAccountIssue(issues []kitshn.CardIssue) bool {
+	for _, issue := range issues {
+		if strings.HasPrefix(issue.Kind, "accounts.") {
+			return true
+		}
+	}
+	return false
+}
+
+func isNoAccountsRefusal(reason string) bool {
+	lower := strings.ToLower(reason)
+	return strings.Contains(lower, "keeps no accounts") || strings.Contains(lower, "no accounts")
 }
 
 func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, link string) error {

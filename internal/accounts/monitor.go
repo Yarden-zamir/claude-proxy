@@ -21,6 +21,9 @@ const (
 	// DefaultExpiringThreshold triggers `accounts.expiring` well inside CLIProxyAPI's 4h RefreshLead,
 	// indicating that automatic background token refresh has failed to renew the access token.
 	DefaultExpiringThreshold = 1 * time.Hour
+	// DefaultExpiredGrace delays escalating a newly expired access token to critical `accounts.logged_out`,
+	// giving CLIProxyAPI time to refresh after sleep or a brief offline period without paging immediately.
+	DefaultExpiredGrace = 10 * time.Minute
 	// DefaultStaleThreshold triggers `accounts.stale` when no token refresh has occurred for 30 days.
 	DefaultStaleThreshold = 30 * 24 * time.Hour
 
@@ -205,6 +208,7 @@ type Monitor struct {
 	since             map[string]int64
 	Now               func() time.Time
 	ExpiringThreshold time.Duration
+	ExpiredGrace      time.Duration
 	StaleThreshold    time.Duration
 }
 
@@ -213,6 +217,7 @@ func NewMonitor() *Monitor {
 		since:             map[string]int64{},
 		Now:               time.Now,
 		ExpiringThreshold: DefaultExpiringThreshold,
+		ExpiredGrace:      DefaultExpiredGrace,
 		StaleThreshold:    DefaultStaleThreshold,
 	}
 }
@@ -234,6 +239,10 @@ func (m *Monitor) Evaluate(authDir string, bindings map[string]SlotBinding, core
 	expiringWindow := m.ExpiringThreshold
 	if expiringWindow <= 0 {
 		expiringWindow = DefaultExpiringThreshold
+	}
+	expiredGrace := m.ExpiredGrace
+	if expiredGrace <= 0 {
+		expiredGrace = DefaultExpiredGrace
 	}
 	staleWindow := m.StaleThreshold
 	if staleWindow <= 0 {
@@ -294,9 +303,9 @@ func (m *Monitor) Evaluate(authDir string, bindings map[string]SlotBinding, core
 			} else {
 				slotFiles = byProvider[provider]
 			}
-			slotIssues, healthyCount := evaluateSlot(slotID, provider, slotFiles, missingBound, nowTime, expiringWindow, staleWindow)
+			slotIssues, slotAvailable := evaluateSlot(slotID, provider, slotFiles, missingBound, nowTime, expiringWindow, expiredGrace, staleWindow)
 			withAccounts = append(withAccounts, slotIssues...)
-			if slotID == ProviderClaude && healthyCount > 0 {
+			if slotID == ProviderClaude && slotAvailable {
 				claudeReady = true
 			}
 		}
@@ -344,8 +353,8 @@ func evaluateSlot(
 	files []AuthFileStatus,
 	missingBound int,
 	now time.Time,
-	expiringWindow, staleWindow time.Duration,
-) ([]kitshn.CardIssue, int) {
+	expiringWindow, expiredGrace, staleWindow time.Duration,
+) ([]kitshn.CardIssue, bool) {
 	total := len(files) + missingBound
 	if total == 0 {
 		return []kitshn.CardIssue{{
@@ -353,15 +362,17 @@ func evaluateSlot(
 			Severity: "critical",
 			SlotID:   slotID,
 			Detail:   fmt.Sprintf("No active %s subscription account in local pool", provider),
-		}}, 0
+		}}, false
 	}
 	var (
-		activeValid    int
-		expiredCount   int
-		disabledCount  int
-		expiringSoon   int
-		staleCount     int
-		earliestExpiry *int64
+		activeValid        int
+		recentlyExpired    int
+		hardExpired        int
+		disabledCount      int
+		expiringSoon       int
+		staleCount         int
+		earliestExpiry     *int64
+		latestRecentExpiry *int64
 	)
 	for _, file := range files {
 		if file.Disabled {
@@ -369,7 +380,15 @@ func evaluateSlot(
 			continue
 		}
 		if file.ExpiredAt != nil && !file.ExpiredAt.After(now) {
-			expiredCount++
+			if now.Sub(*file.ExpiredAt) <= expiredGrace {
+				recentlyExpired++
+				ms := file.ExpiredAt.UnixMilli()
+				if latestRecentExpiry == nil || ms > *latestRecentExpiry {
+					latestRecentExpiry = &ms
+				}
+			} else {
+				hardExpired++
+			}
 			continue
 		}
 		activeValid++
@@ -386,6 +405,15 @@ func evaluateSlot(
 	}
 
 	if activeValid == 0 {
+		if recentlyExpired > 0 {
+			return []kitshn.CardIssue{{
+				Kind:      "accounts.expiring",
+				Severity:  "warning",
+				SlotID:    slotID,
+				ExpiresAt: latestRecentExpiry,
+				Detail:    fmt.Sprintf("%s token expired recently; waiting for background refresh", provider),
+			}}, true
+		}
 		detail := fmt.Sprintf("All %d %s account(s) are expired or disabled; sign in again", total, provider)
 		if missingBound > 0 && len(files) == 0 {
 			detail = fmt.Sprintf("The %s account file for slot %s is missing; sign in again", provider, slotID)
@@ -395,11 +423,11 @@ func evaluateSlot(
 			Severity: "critical",
 			SlotID:   slotID,
 			Detail:   detail,
-		}}, 0
+		}}, false
 	}
 
 	var issues []kitshn.CardIssue
-	broken := expiredCount + disabledCount + missingBound
+	broken := hardExpired + disabledCount + missingBound
 	if broken > 0 {
 		issues = append(issues, kitshn.CardIssue{
 			Kind:     "accounts.error",
@@ -425,7 +453,7 @@ func evaluateSlot(
 			Detail:   fmt.Sprintf("%s account has not refreshed recently", provider),
 		})
 	}
-	return issues, activeValid
+	return issues, true
 }
 
 func (m *Monitor) stampAndCap(raw []kitshn.CardIssue, nowMs int64, active map[string]bool) []kitshn.CardIssue {

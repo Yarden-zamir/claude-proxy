@@ -176,27 +176,29 @@ Kitshn.
 ## Managed accounts
 
 On kitshn protocol 4.6 or later, add `accounts` to the machine’s `external:claude-proxy` card. Use
-`accounts.configure` with the slots you need, `loginOp: "claude-proxy.login"` and `authOrigins` drawn from
-`https://claude.ai` and `https://auth.openai.com`. The map opens a guided Session for `accounts.login`
-(Claude callback or Codex device code). `accounts.logout` calls `claude-proxy.logout` and deletes local auth files.
-Both require control of the card. Sign-in also requires a fresh passkey.
+`accounts.configure` with the `claude` slot (and any optional additional slots), `loginOp: "claude-proxy.login"` and
+`authOrigins` drawn from `https://claude.ai` and `https://auth.openai.com`. The map opens a guided Session for
+`accounts.login` (Claude callback or Codex device code). `accounts.logout` calls `claude-proxy.logout` and deletes
+local auth files while keeping the slot tracked as logged out. Both require control of the card. Sign-in also requires
+a fresh passkey.
 
 Use `claude` and `codex` for the unbound provider pools. Named slots such as `claude_work` track the files
 created or updated by their own logins in private `account-slots.json`. Pool logout leaves those files alone.
 The gateway skips symlinks in `auth-dir` and refuses a symlink as the directory itself. Before guided Claude sign-in, install the
 [loopback-patched helper](third_party/cliproxyapi/README.md) as the local `bin/cli-proxy-api` executable.
 
-A local caller can send `X-Kitshn-Attest` for audience `accounts:<cardId>` and optionally
-`X-Kitshn-Account-Slot` (default `claude`). The router and publisher require a daemon `check` for
-`accounts.use.<slotId>` at level `use`. A rejected attestation cannot fall back to a key or Cloudflare Access.
-Both gateways strip caller credentials and use the local core, even on a client with a preferred peer.
-**The slot selects the grant to check. CLIProxyAPI still chooses the upstream account from its pool.**
-Only grant access to callers trusted to use that pool.
+A local caller can send `X-Kitshn-Attest` for audience `accounts:<cardId>` (with optional
+`X-Kitshn-Account-Slot: claude`). The router and publisher require a daemon `check` for
+`accounts.use.claude` at level `use` and refuse any non-`claude` slot header, because the gateway proxies Anthropic
+routes to the machine’s local Claude pool and cannot pin spend to a named or non-Claude account. A rejected attestation
+cannot fall back to a key or Cloudflare Access. Both gateways strip caller credentials and use the local core, even on
+a client with a preferred peer. Only grant `accounts.use.claude` to callers trusted to spend that machine’s Claude pool.
 
 The gateway checks local health every minute and after account changes. It sends changed `card-issue` lists
-for logged-out, expiring, stale or broken accounts and an unreachable core. Without `accounts` it reports
-`claude-proxy.pool_empty` for an empty Claude pool and retries account reporting when grants change.
-Health details omit filenames, email addresses and tokens.
+for logged-out, expiring, stale or broken accounts and an unreachable core. Recently expired access tokens wait through
+a 10-minute grace window as `accounts.expiring` (warning) so background refresh after sleep does not page immediately,
+then escalate to `accounts.logged_out` (critical). Without `accounts` it reports `claude-proxy.pool_empty` for an empty
+Claude pool and retries account reporting when grants change. Health details omit filenames, email addresses and tokens.
 
 ## Local sign-in and usage
 

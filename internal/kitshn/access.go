@@ -215,8 +215,10 @@ func (a *Access) check(ctx context.Context, snapshot accessSnapshot, request Gra
 }
 
 // AuthorizeAttested verifies an audience-bound kitshn attestation (`X-Kitshn-Attest`) against the daemon's local
-// leased `accounts.use.<slotId>` grants. It returns `(grant, true, nil)` when attested and allowed, `(zero, false, nil)`
-// when no `X-Kitshn-Attest` header is present, and `(zero, true, err)` when the header is present but invalid or refused.
+// leased `accounts.use.claude` grant. Because this gateway forwards Anthropic routes to the machine's local Claude
+// pool and cannot pin spend to a named or non-Claude account, any `X-Kitshn-Account-Slot` other than `claude` is
+// refused. Returns `(grant, true, nil)` when attested and allowed, `(zero, false, nil)` when `X-Kitshn-Attest` is
+// absent, and `(zero, true, err)` when present but invalid or refused.
 func (a *Access) AuthorizeAttested(ctx context.Context, raw http.Header) (Grant, bool, error) {
 	values := raw.Values(AttestHeader)
 	if len(values) == 0 {
@@ -232,7 +234,7 @@ func (a *Access) AuthorizeAttested(ctx context.Context, raw http.Header) (Grant,
 		return Grant{}, true, ErrAccessDenied
 	}
 	if len(slotValues) == 1 {
-		if !ValidAccountSlotID(slotValues[0]) {
+		if !ValidAccountSlotID(slotValues[0]) || slotValues[0] != DefaultAccountSlot {
 			return Grant{}, true, ErrAccessDenied
 		}
 		slotID = slotValues[0]

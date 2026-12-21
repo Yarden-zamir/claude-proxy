@@ -258,14 +258,16 @@ func TestAccessAuthorizeAttestedAndRevocationWatch(t *testing.T) {
 	if _, present, err := access.AuthorizeAttested(context.Background(), http.Header{}); present || err != nil {
 		t.Fatalf("absent header should return present=false, err=nil; got present=%v err=%v", present, err)
 	}
-	// Bad slot ID fails closed without calling daemon.
-	if _, present, err := access.AuthorizeAttested(context.Background(), http.Header{
-		AttestHeader:      {"tok"},
-		AccountSlotHeader: {"Bad-Slot"},
-	}); !present || !errors.Is(err, ErrAccessDenied) {
-		t.Fatalf("bad slot should fail closed: present=%v err=%v", present, err)
+	// Non-claude and malformed slot IDs fail closed without calling daemon.
+	for _, badSlot := range []string{"Bad-Slot", "claude_work", "codex"} {
+		if _, present, err := access.AuthorizeAttested(context.Background(), http.Header{
+			AttestHeader:      {"tok"},
+			AccountSlotHeader: {badSlot},
+		}); !present || !errors.Is(err, ErrAccessDenied) {
+			t.Fatalf("slot %q should fail closed: present=%v err=%v", badSlot, present, err)
+		}
 	}
-	// A named slot must survive every recheck.
+	// Default / explicit `claude` slot survives recheck.
 	answers <- map[string]any{
 		"allowed": true,
 		"visitor": map[string]any{"verifier": "place", "externalId": "m1/t3:thread-1", "passkey": false},
@@ -273,14 +275,14 @@ func TestAccessAuthorizeAttestedAndRevocationWatch(t *testing.T) {
 	}
 	hdrs := http.Header{
 		AttestHeader:      {"signed-attest-token"},
-		AccountSlotHeader: {"claude_work"},
+		AccountSlotHeader: {"claude"},
 	}
 	grant, present, err := access.AuthorizeAttested(context.Background(), hdrs)
 	if !present || err != nil {
 		t.Fatalf("valid attested request failed: present=%v err=%v", present, err)
 	}
 	req := <-requests
-	if req.Type != "check" || req.CardID != "card-1" || req.Level != "use" || req.Op != "accounts.use.claude_work" || req.Attest != "signed-attest-token" {
+	if req.Type != "check" || req.CardID != "card-1" || req.Level != "use" || req.Op != "accounts.use.claude" || req.Attest != "signed-attest-token" {
 		t.Fatalf("unexpected check request: %+v", req)
 	}
 	grant.StripIdentity(hdrs)
@@ -294,7 +296,7 @@ func TestAccessAuthorizeAttestedAndRevocationWatch(t *testing.T) {
 	access.Changed(c)
 	answers <- map[string]any{"allowed": false, "visitor": nil, "reason": "paused"}
 	recheck := <-requests
-	if recheck.Op != "accounts.use.claude_work" || recheck.Attest != "signed-attest-token" {
+	if recheck.Op != "accounts.use.claude" || recheck.Attest != "signed-attest-token" {
 		t.Fatalf("Watch did not recheck attested grant: %+v", recheck)
 	}
 	select {

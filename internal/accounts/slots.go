@@ -150,8 +150,15 @@ func (s *SlotStore) loadLocked() (map[string]SlotBinding, error) {
 	owners := make(map[string]string)
 	for slotID, binding := range raw {
 		provider := NormalizeProvider(binding.Provider)
-		if expected, ok := ProviderForSlot(slotID, nil); !ok || IsPoolSlot(slotID) || provider != expected {
+		if expected, ok := ProviderForSlot(slotID, nil); !ok || provider != expected {
 			return nil, errors.New("invalid account slot binding")
+		}
+		if IsPoolSlot(slotID) {
+			if len(binding.Files) > 0 {
+				return nil, errors.New("invalid pool slot binding")
+			}
+			clean[slotID] = SlotBinding{Provider: provider}
+			continue
 		}
 		var files []string
 		for _, name := range binding.Files {
@@ -168,7 +175,8 @@ func (s *SlotStore) loadLocked() (map[string]SlotBinding, error) {
 	return clean, nil
 }
 
-// Bind records a named slot. A pool login cannot silently claim a named account.
+// Bind records a slot after login. Pool slots record only that the slot is tracked (never claiming individual files,
+// and never taking a file already owned by a named slot).
 func (s *SlotStore) Bind(slotID, provider, fileName string) error {
 	if !kitshn.ValidAccountSlotID(slotID) || !validAuthFileName(fileName) {
 		return errors.New("invalid account slot binding")
@@ -189,7 +197,8 @@ func (s *SlotStore) Bind(slotID, provider, fileName string) error {
 		}
 	}
 	if IsPoolSlot(slotID) {
-		return nil
+		bindings[slotID] = SlotBinding{Provider: provider}
+		return s.saveLocked(bindings)
 	}
 	entry := bindings[slotID]
 	entry.Provider = provider
@@ -200,18 +209,23 @@ func (s *SlotStore) Bind(slotID, provider, fileName string) error {
 	return s.saveLocked(bindings)
 }
 
-// Delete removes any explicit binding for slotID.
-func (s *SlotStore) Delete(slotID string) error {
+// Clear empties slotID's bound files while keeping slotID tracked so health monitoring reports it as logged out
+// instead of omitting it (which kitshn renders as Ready).
+func (s *SlotStore) Clear(slotID, provider string) error {
+	if !kitshn.ValidAccountSlotID(slotID) {
+		return errors.New("invalid account slot binding")
+	}
+	provider = NormalizeProvider(provider)
+	if expected, ok := ProviderForSlot(slotID, nil); !ok || provider != expected {
+		return errors.New("unsupported account provider")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	bindings, err := s.loadLocked()
 	if err != nil {
 		return err
 	}
-	if _, ok := bindings[slotID]; !ok {
-		return nil
-	}
-	delete(bindings, slotID)
+	bindings[slotID] = SlotBinding{Provider: provider}
 	return s.saveLocked(bindings)
 }
 

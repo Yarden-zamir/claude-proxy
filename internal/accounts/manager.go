@@ -142,8 +142,7 @@ func (m *Manager) HandleLoginSession(ctx context.Context, session *kitshn.Sessio
 	default:
 	}
 	if session.Op != LoginOp {
-		closeErr = "unsupported login session op"
-		fail(closeErr)
+		fail("unsupported login session op")
 		return
 	}
 	if session.CardID == nil || expectedCardID == "" || *session.CardID != expectedCardID {
@@ -266,7 +265,13 @@ func (m *Manager) HandleLoginSession(ctx context.Context, session *kitshn.Sessio
 		if strings.Contains(lower, "authentication successful") || strings.Contains(lower, "login successful") {
 			sawSuccess = true
 		}
-		if strings.Contains(lower, "authentication failed") || strings.Contains(lower, "login failed") || strings.Contains(lower, "port ") && strings.Contains(lower, "in use") {
+		if strings.Contains(lower, "authentication failed") ||
+			strings.Contains(lower, "login failed") ||
+			strings.Contains(lower, "already in use") ||
+			(strings.Contains(lower, "port ") && strings.Contains(lower, "in use")) ||
+			strings.Contains(lower, "timed out") ||
+			strings.Contains(lower, "timeout waiting") ||
+			strings.Contains(lower, "state mismatch") {
 			sawFailure = sanitizeLoginError(line)
 		}
 
@@ -314,19 +319,39 @@ func (m *Manager) HandleLoginSession(ctx context.Context, session *kitshn.Sessio
 
 	// CLIProxyAPI can exit zero on failure. A log message alone proves no
 	// durable effect, and a background refresh alone proves no login.
-	changedFile := findUpdatedAuthFile(m.AuthDir, provider, before)
-	if changedFile != "" && m.OnChanged != nil {
-		defer m.OnChanged()
+	newValid, updatedValid, allNew := diffAuthFiles(m.AuthDir, provider, before)
+	cleanupNewFiles := func() {
+		for _, name := range allNew {
+			if !validAuthFileName(name) {
+				continue
+			}
+			full := filepath.Join(m.AuthDir, name)
+			info, err := os.Lstat(full)
+			if err == nil && info.Mode().IsRegular() {
+				_ = os.Remove(full)
+			}
+		}
 	}
+	var changedFile string
+	if len(newValid) == 1 {
+		changedFile = newValid[0]
+	} else if len(newValid) == 0 && len(updatedValid) == 1 {
+		changedFile = updatedValid[0]
+	}
+
 	if cancelledByUser || ctx.Err() != nil {
+		cleanupNewFiles()
 		fail("sign-in was cancelled")
 		return
 	}
-	_, wasPresent := before[changedFile]
-	if waitErr == nil && sentStep && (sawSuccess || !wasPresent) && sawFailure == "" && changedFile != "" {
+	if waitErr == nil && sentStep && (sawSuccess || len(newValid) == 1) && sawFailure == "" && changedFile != "" {
 		if err := m.Store.Bind(input.SlotID, provider, changedFile); err != nil {
+			cleanupNewFiles()
 			fail("local sign-in completed but the account slot could not be saved")
 			return
+		}
+		if m.OnChanged != nil {
+			m.OnChanged()
 		}
 		sendJSON(map[string]any{"kind": "done"})
 		exitCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -335,6 +360,7 @@ func (m *Manager) HandleLoginSession(ctx context.Context, session *kitshn.Sessio
 		return
 	}
 
+	cleanupNewFiles()
 	if sawFailure != "" {
 		fail(sawFailure)
 		return
@@ -350,7 +376,10 @@ func (m *Manager) HandleLoginSession(ctx context.Context, session *kitshn.Sessio
 func (m *Manager) readLoginInput(ctx context.Context, session *kitshn.SessionHandle, ready *atomic.Bool, stdin io.Writer) bool {
 	ticker := time.NewTicker(sessionKeepaliveInterval)
 	defer ticker.Stop()
-	var buf []byte
+	var (
+		buf      []byte
+		inFlight atomic.Bool
+	)
 	for {
 		select {
 		case <-ctx.Done():
@@ -369,8 +398,11 @@ func (m *Manager) readLoginInput(ctx context.Context, session *kitshn.SessionHan
 				continue
 			}
 			switch frame.Channel {
-			case kitshn.ChannelSignal, kitshn.ChannelClose:
+			case kitshn.ChannelSignal:
 				return true
+			case kitshn.ChannelClose:
+				// Stdin EOF is normal for non-interactive or device-code clients; wait for helper completion.
+				continue
 			case kitshn.ChannelStdin:
 				if len(buf)+len(frame.Payload) > maxStdinLineBytes {
 					return true
@@ -391,8 +423,11 @@ func (m *Manager) readLoginInput(ctx context.Context, session *kitshn.SessionHan
 					case "cancel":
 						return true
 					case "callback":
-						if query, ok := extractCallbackQuery(msg.Value); ok && ready.CompareAndSwap(true, false) {
-							go m.deliverClaudeCallback(ctx, query, stdin)
+						if query, ok := extractCallbackQuery(msg.Value); ok && ready.Load() && inFlight.CompareAndSwap(false, true) {
+							go func(q url.Values) {
+								defer inFlight.Store(false)
+								m.deliverClaudeCallback(ctx, q, stdin)
+							}(query)
 						}
 					}
 				}
@@ -471,7 +506,7 @@ func sanitizeLoginError(line string) string {
 	switch {
 	case strings.Contains(lower, "in use"):
 		return "The local OAuth callback port is already in use on this machine."
-	case strings.Contains(lower, "timeout"):
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "timed out"):
 		return "The sign-in timed out before completing."
 	case strings.Contains(lower, "state mismatch"):
 		return "The callback state did not match this sign-in session. Start again."
@@ -511,14 +546,17 @@ func snapshotAuthFiles(authDir string) (map[string]fileSnapshot, error) {
 	return snap, nil
 }
 
-func findUpdatedAuthFile(authDir, provider string, before map[string]fileSnapshot) string {
+// diffAuthFiles compares authDir against the pre-login snapshot, separating newly created valid files
+// from modified pre-existing ones (so a concurrent refresh cannot obscure a newly created login file)
+// and listing all newly created provider files so failed/cancelled logins can clean them up.
+func diffAuthFiles(authDir, provider string, before map[string]fileSnapshot) (newValid, updatedValid, allNew []string) {
 	statuses, _, err := ScanAuthDir(authDir)
 	if err != nil {
-		return ""
+		return nil, nil, nil
 	}
-	var changed string
+	now := time.Now()
 	for _, st := range statuses {
-		if st.Provider != provider || st.Disabled || (st.ExpiredAt != nil && !st.ExpiredAt.After(time.Now())) {
+		if st.Provider != provider {
 			continue
 		}
 		info, err := os.Lstat(filepath.Join(authDir, st.FileName))
@@ -526,14 +564,19 @@ func findUpdatedAuthFile(authDir, provider string, before map[string]fileSnapsho
 			continue
 		}
 		prev, existed := before[st.FileName]
-		if !existed || info.ModTime().After(prev.modTime) || info.Size() != prev.size {
-			if changed != "" {
-				return "" // A concurrent refresh makes attribution ambiguous.
-			}
-			changed = st.FileName
+		if !existed {
+			allNew = append(allNew, st.FileName)
+		}
+		if st.Disabled || (st.ExpiredAt != nil && !st.ExpiredAt.After(now)) {
+			continue
+		}
+		if !existed {
+			newValid = append(newValid, st.FileName)
+		} else if info.ModTime().After(prev.modTime) || info.Size() != prev.size {
+			updatedValid = append(updatedValid, st.FileName)
 		}
 	}
-	return changed
+	return newValid, updatedValid, allNew
 }
 
 // HandleLogout removes the local OAuth auth file(s) for slotID inside authDir and triggers an issue refresh.
@@ -594,7 +637,7 @@ func (m *Manager) HandleLogout(rawInput json.RawMessage, cardID *string, expecte
 		}
 		removed++
 	}
-	if err := m.Store.Delete(input.SlotID); err != nil {
+	if err := m.Store.Clear(input.SlotID, provider); err != nil {
 		return nil, errors.New("could not clear account slot binding")
 	}
 	return map[string]any{"slotId": input.SlotID, "removed": removed}, nil
