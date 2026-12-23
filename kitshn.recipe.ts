@@ -12,6 +12,7 @@ import { defineApps, plugin } from "kitshn";
 // from `<data dir>/kitshn-card-id`. The other machines are listed below as soon as their card IDs are known.
 export default defineApps({
   mac: plugin("claude-proxy", { release: "latest" }, { card: "8be8e13b-212b-4549-824c-1666087fd4d4" }),
+  bigmac: plugin("claude-proxy", { release: "latest" }, { card: "fa657a76-9d59-488e-af1d-6a9dc1aa77bd" }),
   vps: plugin("claude-proxy", { release: "latest" }, { card: "fa9ca77e-53c2-4aa7-a6b9-84d1309c292b" }),
   oraclevps: plugin("claude-proxy", { release: "latest" }, { card: "257343d5-032c-4511-b360-8e7f8e037c09" }),
 });
