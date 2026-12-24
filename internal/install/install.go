@@ -25,8 +25,8 @@ import (
 )
 
 type Options struct {
-	DataDir, KitshnCLI, Role, PreferredMachine string
-	ProxyPort, ListenPort                      int
+	DataDir, KitshnCLI    string
+	ProxyPort, ListenPort int
 }
 
 func Apply(options Options) error {
@@ -64,10 +64,7 @@ func Apply(options Options) error {
 		}
 	}
 	if _, err := os.Stat(filepath.Join(options.DataDir, "provider-instance")); errors.Is(err, os.ErrNotExist) {
-		seed := map[string]any{"enabled": true, "role": options.Role, "proxyPort": options.ProxyPort}
-		if options.PreferredMachine != "" {
-			seed["preferredMachine"] = options.PreferredMachine
-		}
+		seed := map[string]any{"enabled": true, "proxyPort": options.ProxyPort}
 		if options.ListenPort != 0 {
 			seed["listenPort"] = options.ListenPort
 		}
@@ -123,6 +120,30 @@ func Apply(options Options) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(options.DataDir, "installed-gateway.sha256"), []byte(digest+"\n"), 0600)
+}
+
+// RestartCore restarts the service of the core after an update. It changes no service definition.
+func RestartCore() error {
+	manifest, err := recipe.Load()
+	if err != nil {
+		return err
+	}
+	platform := manifest.Platforms[runtime.GOOS]
+	return restartService(platform.Supervisor, platform.CoreService, run)
+}
+
+func restartService(supervisor, name string, command func(string, ...string) error) error {
+	switch supervisor {
+	case "launchd":
+		return command("launchctl", "kickstart", "-k", "gui/"+strconv.Itoa(os.Getuid())+"/"+name)
+	case "systemd-user":
+		return command("systemctl", "--user", "restart", name+".service")
+	case "task-scheduler":
+		return command("powershell.exe", "-NoProfile", "-Command",
+			"$ErrorActionPreference='Stop';$name="+ps(name)+";$old=Get-ScheduledTask -TaskName $name;"+stopWindowsTask()+";Start-ScheduledTask -TaskName $name")
+	default:
+		return errors.New("unsupported user service supervisor")
+	}
 }
 
 func requireLinger(query func() ([]byte, error)) error {

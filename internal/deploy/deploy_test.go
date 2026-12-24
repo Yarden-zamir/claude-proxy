@@ -233,7 +233,7 @@ func TestInstallOfTheRunningReleaseOnlyAppliesPlacement(t *testing.T) {
 	d.Transport = github
 	var placed json.RawMessage
 	d.SetPlacement = func(_ context.Context, machine json.RawMessage) error { placed = machine; return nil }
-	in, cfg := input(t, `{"placement":{"enabled":true,"role":"publish"}}`)
+	in, cfg := input(t, `{"placement":{"enabled":true,"listenPort":18318}}`)
 	result, err := d.Install(context.Background(), in, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -241,7 +241,7 @@ func TestInstallOfTheRunningReleaseOnlyAppliesPlacement(t *testing.T) {
 	if result.Changed || !result.Placement || cfg.Release != "latest" {
 		t.Fatalf("unexpected result %+v for config %+v", result, cfg)
 	}
-	if !json.Valid(placed) || !strings.Contains(string(placed), `"publish"`) {
+	if !json.Valid(placed) || !strings.Contains(string(placed), `"listenPort":18318`) {
 		t.Fatalf("placement not passed on: %s", placed)
 	}
 	for _, request := range github.requests {
@@ -274,7 +274,7 @@ func TestParseInputRejectsWhatItCannotHonour(t *testing.T) {
 		{"url in config", `{"cardId":"card-1","config":{"url":"https://evil.example/gw"},"env":{}}`, "only release and placement"},
 		{"bad tag", `{"cardId":"card-1","config":{"release":"../../x"},"env":{}}`, "release must be"},
 		{"backup", `{"cardId":"card-1","config":null,"env":{},"backup":{"paths":["a"]}}`, "no app data"},
-		{"bad placement", `{"cardId":"card-1","config":{"placement":{"role":"client"}},"env":{}}`, "preferred machine"},
+		{"bad placement", `{"cardId":"card-1","config":{"placement":{"role":"client"}},"env":{}}`, "remove role"},
 		{"not an object", `[]`, "takes {cardId"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -299,23 +299,6 @@ func TestCheckAssetURL(t *testing.T) {
 		if err := CheckAssetURL(raw); (err == nil) != ok {
 			t.Errorf("CheckAssetURL(%q) = %v, want ok %v", raw, err, ok)
 		}
-	}
-}
-
-func TestInstallChecksPlacementBeforeAnyDownload(t *testing.T) {
-	d, executable := installed(t, []byte("old gateway"))
-	d.MachineID = "machine-1"
-	d.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("no request expected") })
-	d.SetPlacement = func(context.Context, json.RawMessage) error {
-		t.Fatal("wrote a placement that routes to its own machine")
-		return nil
-	}
-	in, cfg := input(t, `{"placement":{"enabled":true,"role":"client","preferredMachine":"machine-1"}}`)
-	if _, err := d.Install(context.Background(), in, cfg); err == nil || !strings.Contains(err.Error(), "its own machine") {
-		t.Fatalf("error %v", err)
-	}
-	if got, _ := os.ReadFile(executable); string(got) != "old gateway" {
-		t.Fatal("the binary changed")
 	}
 }
 

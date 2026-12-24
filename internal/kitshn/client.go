@@ -9,9 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,27 +22,9 @@ const Capability = "external:" + Provider
 
 var ErrDisconnected = errors.New("Kitshn plugin socket is disconnected")
 
-// IdentityHeaders are the Cloudflare Access headers that daemon v3 `check` verifies.
-var IdentityHeaders = []string{
-	"cf-access-jwt-assertion",
-	"cf-access-client-id",
-	"cf-access-client-secret",
-	"cookie",
-}
-
-type Peer struct {
-	CardID       string   `json:"cardId"`
-	MachineID    string   `json:"machineId"`
-	Address      string   `json:"address"`
-	Capabilities []string `json:"capabilities"`
-}
-
 type Registration struct {
 	Protocol        string
-	LinkSocket      string
 	MachineID       string
-	Server          string
-	Peers           []Peer
 	ProtocolWarning string
 }
 
@@ -53,7 +33,6 @@ type Event struct {
 	Blob    json.RawMessage `json:"blob,omitempty"`
 	Rev     *string         `json:"rev,omitempty"`
 	CardIDs []string        `json:"cardIds,omitempty"`
-	Peers   []Peer          `json:"peers,omitempty"`
 }
 
 type Visitor struct {
@@ -512,7 +491,7 @@ func (c *Client) read() {
 	}
 }
 
-// Register queries daemon status (for machineId and server) and registers the
+// Register queries daemon status (for machineId) and registers the
 // claude-proxy plugin and its ops over plugins.sock.
 func (c *Client) Register(ctx context.Context, ops []OpSpec) (Registration, error) {
 	return c.RegisterManifest(ctx, Manifest{Ops: ops})
@@ -528,7 +507,6 @@ func (c *Client) RegisterManifest(ctx context.Context, manifest Manifest) (Regis
 	var status struct {
 		Protocol  string `json:"protocol"`
 		MachineID string `json:"machineId"`
-		Server    string `json:"server"`
 	}
 	if json.Unmarshal(statusRaw, &status) != nil || status.MachineID == "" {
 		return Registration{}, errors.New("Kitshn daemon status missing machineId")
@@ -558,9 +536,7 @@ func (c *Client) RegisterManifest(ctx context.Context, manifest Manifest) (Regis
 		return Registration{}, err
 	}
 	var reg struct {
-		Protocol   string `json:"protocol"`
-		LinkSocket string `json:"linkSocket"`
-		Peers      []Peer `json:"peers"`
+		Protocol string `json:"protocol"`
 	}
 	if json.Unmarshal(regRaw, &reg) != nil || reg.Protocol == "" {
 		return Registration{}, errors.New("Kitshn did not accept the proxy plugin")
@@ -572,10 +548,7 @@ func (c *Client) RegisterManifest(ctx context.Context, manifest Manifest) (Regis
 	}
 	return Registration{
 		Protocol:        reg.Protocol,
-		LinkSocket:      reg.LinkSocket,
 		MachineID:       status.MachineID,
-		Server:          status.Server,
-		Peers:           reg.Peers,
 		ProtocolWarning: warning,
 	}, nil
 }
@@ -591,23 +564,6 @@ func (c *Client) StateInit(ctx context.Context, blob any) (bool, error) {
 		return false, err
 	}
 	return true, nil
-}
-
-// Check asks daemon v3 whether the visitor carrying headers holds level on cardID.
-func (c *Client) Check(ctx context.Context, cardID string, headers map[string]string) (CheckResult, error) {
-	raw, err := c.Call(ctx, "check", map[string]any{
-		"cardId":  cardID,
-		"headers": headers,
-		"level":   "view",
-	})
-	if err != nil {
-		return CheckResult{}, err
-	}
-	var result CheckResult
-	if json.Unmarshal(raw, &result) != nil {
-		return CheckResult{}, errors.New("Kitshn returned an unreadable check result")
-	}
-	return result, nil
 }
 
 // CheckAccountUse verifies an audience-bound attestation (`aud: accounts:<cardId>`) for `accounts.use.<slotID>`
@@ -661,29 +617,6 @@ func (c *Client) ReportCardIssues(ctx context.Context, cardID string, issues []C
 	return err
 }
 
-// EndpointHostname derives the tunnel hostname for this machine from the kitshn server URL.
-func EndpointHostname(serverURL, machineID string) string {
-	parsed, err := url.Parse(serverURL)
-	if err != nil || parsed.Hostname() == "" {
-		return ""
-	}
-	parts := strings.Split(parsed.Hostname(), ".")
-	if len(parts) < 2 {
-		return ""
-	}
-	zone := strings.Join(parts[1:], ".")
-	return fmt.Sprintf("claude-proxy-%s.%s", machineID, zone)
-}
-
-// EndpointConfig describes only the proxy capability. The owner controls the card name.
-func EndpointConfig(status, hostname string) map[string]any {
-	body := map[string]any{"status": status}
-	if hostname != "" {
-		body["address"] = hostname
-	}
-	return body
-}
-
 func (c *Client) setCapability(ctx context.Context, cardID string, data map[string]any) error {
 	_, err := c.Call(ctx, "call-op", map[string]any{
 		"op":    "card.set_capability",
@@ -704,8 +637,7 @@ func (c *Client) SetState(ctx context.Context, blob any) error {
 }
 
 // EnsureCard updates the capability on this machine or creates a private card when cardID is empty or kitshn
-// has no such card. It returns the card ID in use, which the caller persists before it calls Expose.
-// Every machine keeps one card, publishing or not: `claude-proxy.deploy` reaches a machine only through a card
+// has no such card. It returns the card ID in use, which the caller persists. Every machine keeps one card: `claude-proxy.deploy` reaches a machine only through a card
 // with the proxy capability placed on it.
 func (c *Client) EnsureCard(ctx context.Context, cardID, machineID string, body map[string]any) (string, error) {
 	if cardID != "" {
@@ -736,26 +668,7 @@ func (c *Client) EnsureCard(ctx context.Context, cardID, machineID string, body 
 	return cardID, nil
 }
 
-// Expose sends the tunnel exposure of the loopback port through the card cardID.
-func (c *Client) Expose(ctx context.Context, cardID, machineID, serverURL string, port int) error {
-	hostname := EndpointHostname(serverURL, machineID)
-	if hostname == "" {
-		return nil
-	}
-	_, err := c.Call(ctx, "expose", map[string]any{
-		"exposures": []any{
-			map[string]any{
-				"kind":     "tunnel",
-				"cardId":   cardID,
-				"hostname": hostname,
-				"service":  map[string]any{"kind": "port", "port": port},
-			},
-		},
-	})
-	return err
-}
-
-// Withdraw removes the tunnel exposure of this plugin.
+// Withdraw removes the tunnel exposure that a gateway before this version published.
 func (c *Client) Withdraw(ctx context.Context) error {
 	_, err := c.Call(ctx, "expose", map[string]any{"exposures": []any{}})
 	return err

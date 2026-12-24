@@ -222,7 +222,7 @@ func TestAccessAuthorizeAttestedAndRevocationWatch(t *testing.T) {
 	c, daemon := pipeClient(t)
 	dec, enc := json.NewDecoder(daemon), json.NewEncoder(daemon)
 	access := NewAccess()
-	if err := access.Connect(c, "card-1", IdentityHeaders); err != nil {
+	if err := access.Connect(c, "card-1"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -285,10 +285,6 @@ func TestAccessAuthorizeAttestedAndRevocationWatch(t *testing.T) {
 	if req.Type != "check" || req.CardID != "card-1" || req.Level != "use" || req.Op != "accounts.use.claude" || req.Attest != "signed-attest-token" {
 		t.Fatalf("unexpected check request: %+v", req)
 	}
-	grant.StripIdentity(hdrs)
-	if hdrs.Get(AttestHeader) != "" || hdrs.Get(AccountSlotHeader) != "" {
-		t.Fatalf("StripIdentity leaked attestation headers: %+v", hdrs)
-	}
 
 	// Revocation via grants-changed cancels Watch immediately via CheckAccountUse recheck.
 	lost := make(chan struct{})
@@ -319,7 +315,7 @@ func TestAttestationRefusals(t *testing.T) {
 		}
 	}
 	c, daemon := pipeClient(t)
-	if err := a.Connect(c, "fixture", IdentityHeaders); err != nil {
+	if err := a.Connect(c, "fixture"); err != nil {
 		t.Fatal(err)
 	}
 	go func() {

@@ -14,15 +14,18 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
-	recipe "github.com/Yarden-zamir/claude-proxy"
 	"github.com/Yarden-zamir/claude-proxy/internal/accounts"
+	"github.com/Yarden-zamir/claude-proxy/internal/core"
 	"github.com/Yarden-zamir/claude-proxy/internal/coreconfig"
+	"github.com/Yarden-zamir/claude-proxy/internal/coreupdate"
 	"github.com/Yarden-zamir/claude-proxy/internal/deploy"
 	"github.com/Yarden-zamir/claude-proxy/internal/gateway"
 	"github.com/Yarden-zamir/claude-proxy/internal/kitshn"
@@ -45,26 +48,37 @@ var ops = []kitshn.OpSpec{
 		Ask:   &kitshn.OpAsk{Text: "Install a claude-proxy release on this machine and restart its gateway[, with {config}].", Secret: []string{"env"}},
 	},
 	{
+		Name:  accounts.ListOp,
+		Mode:  "call",
+		Level: "control",
+		Ask:   &kitshn.OpAsk{Text: "Show the accounts of this proxy, with their email addresses and limits."},
+	},
+	{
 		Name:  accounts.LoginOp,
 		Mode:  "session",
 		Level: "control",
-		Ask:   &kitshn.OpAsk{Text: "Sign in to account slot {slotId} on this machine."},
+		Ask:   &kitshn.OpAsk{Text: "Sign in to a {slotId} account on this machine."},
 	},
 	{
 		Name:  accounts.LogoutOp,
 		Mode:  "call",
 		Level: "control",
-		Ask:   &kitshn.OpAsk{Text: "Remove the local account files for slot {slotId} on this machine."},
+		Ask:   &kitshn.OpAsk{Text: "Sign out of {slotId} on this machine[, only the account {accountId}]."},
 	},
 }
 
 var pluginManifest = kitshn.Manifest{
 	Ops:         ops,
-	Issues:      accounts.ManifestIssues,
-	AuthOrigins: accounts.AuthOrigins,
+	Issues:      accounts.IssueKinds,
+	AuthOrigins: accounts.SignInOrigins(),
 }
 
 const defaultIssuePollInterval = 60 * time.Second
+
+type managedCore interface {
+	accounts.Core
+	Running(context.Context) (int, error)
+}
 
 type cachedPlacement struct {
 	MachineID string          `json:"machineId"`
@@ -76,22 +90,17 @@ type Service struct {
 	kitshnCLI  string
 	instance   string
 	clientPath string
-	corePort   int
+	corePort   atomic.Int64
 	access     *kitshn.Access
 	handler    atomic.Pointer[handlerBox]
 	server     *http.Server
 	listener   net.Listener
 	listenAddr string
-	probeStop  context.CancelFunc
 	lastState  placement.State
-	lastLink   string
-	lastCardID string
 	lastParts  placement.Parts
 	machineID  string
-	// cardID is this machine's endpoint card, persisted in cardIDFile; "" until the first publish creates it.
+	// cardID is this machine's card, persisted in cardIDFile; "" until the first connect creates it.
 	cardID     string
-	serverURL  string
-	peers      []kitshn.Peer
 	configured bool
 	serveError chan error
 	listen     func(string, string) (net.Listener, error)
@@ -103,14 +112,17 @@ type Service struct {
 	deploying  atomic.Bool
 	restart    chan struct{}
 
-	// Managed local accounts & card-issue reporting (protocol 4.6+).
-	authDir       string
-	accountsStore *accounts.SlotStore
-	accountsMgr   *accounts.Manager
-	issueMonitor  *accounts.Monitor
+	// RestartCore restarts the user service of CLIProxyAPI. Without it, the gateway never updates the core.
+	RestartCore func() error
+	// calls is held by every model call. A core update takes it, so it waits for a moment without calls, and calls
+	// that arrive meanwhile wait for the new core.
+	calls         sync.RWMutex
+	core          managedCore
 	issueInterval time.Duration
 	issueTrigger  chan struct{}
-	probeCore     func(ctx context.Context, port int) bool
+	// coreProblem says why the last core update failed, and settingsProblem why kitshn's settings do not apply.
+	coreProblem, settingsProblem atomic.Pointer[string]
+	background                   sync.WaitGroup
 }
 
 func New(dataDir, kitshnCLI string) (*Service, error) {
@@ -132,74 +144,100 @@ func New(dataDir, kitshnCLI string) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	core, _ := os.ReadFile(filepath.Join(dataDir, "config.yaml"))
-	authDir := coreconfig.AuthDir(core, dataDir)
-	coreBin := resolveCoreBin(dataDir)
-	configPath := filepath.Join(dataDir, "config.yaml")
+	config, _ := os.ReadFile(filepath.Join(dataDir, "config.yaml"))
 	// An unknown executable stays "", so a deploy refuses instead of replacing the wrong file.
 	executable, _ := os.Executable()
-	issueTrigger := make(chan struct{}, 1)
-	triggerIssues := func() {
-		select {
-		case issueTrigger <- struct{}{}:
-		default:
-		}
-	}
-	slotStore := accounts.NewSlotStore(dataDir)
-	accountsMgr := accounts.NewManager(dataDir, authDir, coreBin, configPath, slotStore, triggerIssues)
-	return &Service{
+	s := &Service{
 		dataDir:       dataDir,
 		kitshnCLI:     kitshnCLI,
 		instance:      instance,
 		cardID:        cardID,
 		clientPath:    filepath.Join(home, ".claude", "settings.json"),
-		corePort:      coreconfig.Port(core),
 		access:        kitshn.NewAccess(),
 		listen:        net.Listen,
 		serveError:    make(chan error, 1),
 		loggedOnce:    map[string]bool{},
 		executable:    executable,
 		restart:       make(chan struct{}, 1),
-		authDir:       authDir,
-		accountsStore: slotStore,
-		accountsMgr:   accountsMgr,
-		issueMonitor:  accounts.NewMonitor(),
 		issueInterval: defaultIssuePollInterval,
-		issueTrigger:  issueTrigger,
-		probeCore:     probeLoopbackCore,
-	}, nil
+		issueTrigger:  make(chan struct{}, 1),
+	}
+	s.corePort.Store(int64(coreconfig.Port(config)))
+	s.core = core.New(dataDir, func() int { return int(s.corePort.Load()) })
+	return s, nil
 }
 
-func resolveCoreBin(dataDir string) string {
-	suffix := ""
-	if runtime.GOOS == "windows" {
-		suffix = ".exe"
+// checkAccounts asks for a new look at the accounts, now instead of at the next poll.
+func (s *Service) checkAccounts() {
+	select {
+	case s.issueTrigger <- struct{}{}:
+	default:
 	}
-	if manifest, err := recipe.Load(); err == nil {
-		if platform, ok := manifest.Platforms[runtime.GOOS]; ok {
-			suffix = platform.Suffix
-		}
-		if manifest.Core.Executable != "" {
-			rel := strings.ReplaceAll(manifest.Core.Executable, "{suffix}", suffix)
-			return filepath.Join(dataDir, filepath.FromSlash(rel))
-		}
-	}
-	return filepath.Join(dataDir, "bin", "cli-proxy-api"+suffix)
 }
 
-func probeLoopbackCore(ctx context.Context, port int) bool {
-	if port <= 0 || port > 65535 {
-		return true
+// updateCore brings CLIProxyAPI to the version of recipe.json, once for each start of the gateway. A deploy starts a new
+// gateway, so a new version reaches every machine with the next deploy.
+func (s *Service) updateCore(ctx context.Context) {
+	if s.RestartCore == nil {
+		return
 	}
-	var dialer net.Dialer
-	dialCtx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	conn, err := dialer.DialContext(dialCtx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	updater, err := coreupdate.New(s.dataDir)
 	if err != nil {
-		return false
+		log.Print(err)
+		return
 	}
-	_ = conn.Close()
-	return true
+	updater.Restart = s.RestartCore
+	updater.Answers = func(ctx context.Context) bool {
+		_, err := s.core.Accounts(ctx)
+		return err == nil || errors.Is(err, core.ErrKey) // An unknown key is no fault of the new core.
+	}
+	updater.Idle = func(ctx context.Context) (func(), error) {
+		// Apps that call the core directly do not hold the lock, so the core counts too. A core that is not there
+		// has no calls to lose, and the update may repair it.
+		quiet := func() bool {
+			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			running, err := s.core.Running(ctx)
+			return err == nil && running == 0 || errors.Is(err, core.ErrUnreachable)
+		}
+		for deadline := time.Now().Add(24 * time.Hour); time.Now().Before(deadline); {
+			if quiet() && s.calls.TryLock() {
+				if quiet() {
+					return s.calls.Unlock, nil
+				}
+				s.calls.Unlock()
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Second):
+			}
+		}
+		return nil, errors.New("no moment without calls in 24 hours")
+	}
+	for wait := time.Minute; ; wait = min(2*wait, time.Hour) {
+		version, err := updater.Update(ctx)
+		if err == nil {
+			if version != "" {
+				log.Printf("updated CLIProxyAPI to %s", version)
+			}
+			s.coreProblem.Store(nil)
+			s.checkAccounts()
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		text := err.Error()
+		log.Printf("CLIProxyAPI was not updated: %s", text)
+		s.coreProblem.Store(&text)
+		s.checkAccounts()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
 }
 
 func loadInstance(dataDir string) (string, error) {
@@ -263,16 +301,25 @@ func validCardID(value string) bool {
 
 func (s *Service) Run(ctx context.Context) error {
 	defer s.stop()
+	// A core update that already swaps the binary ends before the process does.
+	defer s.background.Wait()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	// This is an availability cache, never an access grant. A publisher still
 	// rejects all calls until the live daemon verifies the visitor.
 	if data, err := os.ReadFile(filepath.Join(s.dataDir, "placement-cache.json")); err == nil {
 		var cached cachedPlacement
 		if len(data) <= 256*1024 && json.Unmarshal(data, &cached) == nil {
-			if err := s.apply(ctx, cached.Parts, cached.MachineID, ""); err != nil {
+			if err := s.apply(ctx, cached.Parts, cached.MachineID); err != nil {
 				log.Print("cached proxy placement could not start")
 			}
 		}
 	}
+	s.background.Add(1)
+	go func() {
+		defer s.background.Done()
+		s.updateCore(ctx)
+	}()
 	delay := time.Second
 	for ctx.Err() == nil {
 		if err := s.connected(ctx); err != nil && ctx.Err() == nil {
@@ -325,12 +372,10 @@ func (s *Service) connected(ctx context.Context) error {
 	}
 	// With no card yet, Access stays disconnected and refuses every visitor until the first publish creates the card.
 	if s.cardID != "" {
-		if err := s.access.Connect(client, s.cardID, kitshn.IdentityHeaders); err != nil {
+		if err := s.access.Connect(client, s.cardID); err != nil {
 			return err
 		}
 	}
-	s.serverURL = registration.Server
-	s.peers = registration.Peers
 	parts := s.lastParts
 	// Drain an immediately pushed state event right after register before
 	// checking initial-placement.json.
@@ -346,8 +391,6 @@ drain:
 				}
 			} else if event.Type == "grants-changed" {
 				s.access.Changed(client)
-			} else if event.Type == "reach-changed" {
-				s.peers = event.Peers
 			}
 		case <-drainTimer.C:
 			break drain
@@ -383,9 +426,14 @@ drain:
 	} else if err := os.Remove(seed); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	link := registration.LinkSocket
+	// Before this version, one role published the proxy at an address. Nothing serves it now, so take it down.
+	requestContext, cancel = context.WithTimeout(ctx, 5*time.Second)
+	if err := client.Withdraw(requestContext); err != nil {
+		log.Print("Kitshn could not withdraw an old address of the proxy")
+	}
+	cancel()
 	reportIssues := s.startIssueReporter(ctx, client, kitshn.SpeaksAccounts(registration.Protocol))
-	if err := s.sync(ctx, client, parts, registration.MachineID, link); err != nil {
+	if err := s.sync(ctx, client, parts, registration.MachineID); err != nil {
 		// Keep the authenticated session and last good placement. A bad shared
 		// value or transient report failure must not disconnect every machine.
 		log.Print("proxy placement update could not complete")
@@ -409,7 +457,7 @@ drain:
 			// An op runs beside this loop, so a long download never holds back a revocation.
 			go s.handleOp(ctx, client, op, s.cardID, s.machineID, parts)
 		case session := <-client.Sessions():
-			go s.accountsMgr.HandleLoginSession(ctx, session, s.cardID)
+			go accounts.Login(ctx, s.core, session, s.cardID, s.checkAccounts)
 		case <-s.issueTrigger:
 			reportIssues(false)
 		case <-issueTicker.C:
@@ -418,28 +466,19 @@ drain:
 			if ctx.Err() != nil {
 				return nil
 			}
-			// New local turns can fall back immediately. Existing publishing
-			// streams end through Access.Disconnect above.
-			_ = s.apply(ctx, s.lastParts, s.machineID, "")
 			return kitshn.ErrDisconnected
 		case event := <-client.Events():
 			switch event.Type {
 			case "grants-changed":
 				s.access.Changed(client)
 				reportIssues(true)
-			case "reach-changed":
-				s.peers = event.Peers
-				if err := s.sync(ctx, client, parts, registration.MachineID, link); err != nil {
-					log.Print("proxy reach update could not complete")
-				}
-				reportIssues(false)
 			case "state":
 				decoded, ok := decodeStateBlob(event.Blob)
 				if !ok {
 					log.Print("proxy state push could not be decoded")
 					continue
 				}
-				if err := s.sync(ctx, client, decoded, registration.MachineID, link); err != nil {
+				if err := s.sync(ctx, client, decoded, registration.MachineID); err != nil {
 					log.Print("proxy placement update could not complete")
 				} else {
 					parts = decoded
@@ -466,15 +505,6 @@ func decodeStateBlob(raw json.RawMessage) (placement.Parts, bool) {
 	return placement.Parts{Machine: raw}, true
 }
 
-func (s *Service) peerCardID(preferredMachine string) string {
-	for _, peer := range s.peers {
-		if peer.MachineID == preferredMachine && slices.Contains(peer.Capabilities, kitshn.Capability) {
-			return peer.CardID
-		}
-	}
-	return ""
-}
-
 func (s *Service) logOnce(line string) {
 	if !s.loggedOnce[line] {
 		s.loggedOnce[line] = true
@@ -482,42 +512,32 @@ func (s *Service) logOnce(line string) {
 	}
 }
 
-func (s *Service) sync(ctx context.Context, client *kitshn.Client, parts placement.Parts, machineID, link string) error {
-	applyErr := s.apply(ctx, parts, machineID, link)
+func (s *Service) sync(ctx context.Context, client *kitshn.Client, parts placement.Parts, machineID string) error {
+	applyErr := s.apply(ctx, parts, machineID)
+	s.settingsProblem.Store(nil)
+	if applyErr != nil {
+		text := applyErr.Error()
+		s.settingsProblem.Store(&text)
+	}
 	return errors.Join(applyErr, s.report(ctx, client))
 }
 
 func (s *Service) report(ctx context.Context, client *kitshn.Client) error {
 	requestContext, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	publishing := s.lastState.Enabled && s.lastState.Role == "publish"
-	var withdrawErr error
-	status, hostname := s.lastState.Role, ""
-	if publishing {
-		status, hostname = "online", kitshn.EndpointHostname(s.serverURL, s.machineID)
-	} else {
-		// Stop the exposure before anything else, as the card update can fail.
-		withdrawErr = client.Withdraw(requestContext)
-		if !s.lastState.Enabled {
-			status = "stopped"
-		}
+	status := "stopped"
+	if s.lastState.Enabled {
+		status = "running"
 	}
-	cardID, err := client.EnsureCard(requestContext, s.cardID, s.machineID, kitshn.EndpointConfig(status, hostname))
-	if err != nil {
-		return errors.Join(withdrawErr, err)
+	cardID, err := client.EnsureCard(requestContext, s.cardID, s.machineID, map[string]any{"status": status})
+	if err != nil || cardID == s.cardID {
+		return err
 	}
-	var newCardErr error
-	if cardID != s.cardID {
-		// A new card: check visitors against its grants, and keep its ID so a restart does not create another card.
-		// Limit: a failed save is not retried in this session, so the next restart creates one more card.
-		// Revisit when the data directory can be unwritable for a long time.
-		s.cardID = cardID
-		newCardErr = errors.Join(s.saveCardID(cardID), s.access.Connect(client, cardID, kitshn.IdentityHeaders))
-	}
-	if !publishing {
-		return errors.Join(withdrawErr, newCardErr)
-	}
-	return errors.Join(newCardErr, client.Expose(requestContext, cardID, s.machineID, s.serverURL, s.lastState.ListenPort))
+	// A new card: check callers against its grants, and keep its ID so a restart does not create another card.
+	// Limit: a failed save is not retried in this session, so the next restart creates one more card.
+	// Revisit when the data directory can be unwritable for a long time.
+	s.cardID = cardID
+	return errors.Join(s.saveCardID(cardID), s.access.Connect(client, cardID))
 }
 
 // handleOp answers one op of the daemon. After a deploy that replaced the binary, it asks Run to end only once
@@ -543,8 +563,15 @@ func (s *Service) handleOp(ctx context.Context, client *kitshn.Client, op kitshn
 
 func (s *Service) runOp(ctx context.Context, client *kitshn.Client, op kitshn.Op, cardID, machineID string, parts placement.Parts) (any, bool, error) {
 	switch op.Op {
+	case accounts.ListOp:
+		if op.CardID == nil || cardID == "" || *op.CardID != cardID {
+			return nil, false, errors.New("claude-proxy.accounts reaches only this machine's proxy card")
+		}
+		list, err := accounts.List(ctx, s.core, time.Now())
+		return map[string]any{"providers": list}, false, err
 	case accounts.LogoutOp:
-		result, err := s.accountsMgr.HandleLogout(op.Input, op.CardID, cardID)
+		defer s.checkAccounts()
+		result, err := accounts.Logout(ctx, s.core, op.Input, op.CardID, cardID)
 		return result, false, err
 	case deploy.OpName:
 	default:
@@ -564,7 +591,6 @@ func (s *Service) runOp(ctx context.Context, client *kitshn.Client, op kitshn.Op
 	deployer := &deploy.Deployer{
 		Executable: s.executable,
 		BinDir:     filepath.Join(s.dataDir, "bin"),
-		MachineID:  machineID,
 		GOOS:       runtime.GOOS,
 		GOARCH:     runtime.GOARCH,
 		Transport:  s.transport,
@@ -588,159 +614,109 @@ func (s *Service) saveCardID(cardID string) error {
 	return writeAtomic(s.dataDir, cardIDFile, []byte(cardID+"\n"))
 }
 
-// The connection loop owns cardID and corePort. Only immutable snapshots
-// reach the reporter, so a slow probe or reply cannot block revocations.
-type issueTarget struct {
-	cardID string
-	port   int
-	grants uint64
-}
-
+// startIssueReporter reports the problems of the accounts beside the connection loop, so a slow core never blocks a
+// revocation. The returned function asks for a report; `true` sends it even when nothing changed.
 func (s *Service) startIssueReporter(ctx context.Context, client *kitshn.Client, enabled bool) func(bool) {
 	if !enabled {
 		return func(bool) {}
 	}
-	updates := make(chan issueTarget, 1)
+	type wish struct {
+		cardID string
+		always bool
+	}
+	wishes := make(chan wish, 1)
 	go func() {
-		var state issueReporter
+		var sent []kitshn.CardIssue
+		sentCard := ""
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-client.Done():
 				return
-			case target := <-updates:
-				s.reportIssues(ctx, client, &state, target)
+			case next := <-wishes:
+				now := time.Now()
+				list, err := accounts.List(ctx, s.core, now)
+				issues := accounts.Issues(list, err, now)
+				if problem := s.settingsProblem.Load(); problem != nil {
+					issues = append(issues, kitshn.CardIssue{Kind: accounts.IssueSettings, Severity: "critical", Detail: *problem})
+				}
+				if problem := s.coreProblem.Load(); problem != nil {
+					issues = append(issues, kitshn.CardIssue{Kind: accounts.IssueUpdate, Severity: "warning", Detail: *problem})
+				}
+				issues = accounts.Stamp(issues, sent, now)
+				if !next.always && sentCard == next.cardID && reflect.DeepEqual(issues, sent) {
+					continue
+				}
+				if s.reportIssues(ctx, client, next.cardID, issues) {
+					sent, sentCard = issues, next.cardID
+				} else {
+					sentCard = "" // A lost answer may have applied the list: send it again next time.
+				}
 			}
 		}
 	}()
-	var grants uint64
-	return func(changed bool) {
-		if changed {
-			grants++
-		}
+	return func(always bool) {
 		if s.cardID == "" {
 			return
 		}
-		// One producer. Coalesce pending polls, retaining the latest grant generation.
+		// One producer: the newest wish replaces one that still waits, and keeps its `always`.
 		select {
-		case <-updates:
+		case waiting := <-wishes:
+			always = always || waiting.always
 		default:
 		}
-		updates <- issueTarget{s.cardID, s.corePort, grants}
+		wishes <- wish{s.cardID, always}
 	}
 }
 
-type issueReporter struct {
-	target     issueTarget
-	sent       bool
-	pluginOnly bool
-	last       []kitshn.CardIssue
-}
-
-func (s *Service) reportIssues(ctx context.Context, client *kitshn.Client, state *issueReporter, target issueTarget) {
-	if state.target.cardID != target.cardID {
-		*state = issueReporter{}
-	}
-	if state.target.grants != target.grants {
-		state.pluginOnly = false
-	}
-	state.target = target
-	bindings, err := s.accountsStore.Load()
-	if err != nil {
-		return // Preserve the last known report until bindings can be read again.
-	}
-	coreHealthy := target.port <= 0 || s.probeCore(ctx, target.port)
-	eval := s.issueMonitor.Evaluate(s.authDir, bindings, coreHealthy)
-	for {
-		desired := eval.WithAccounts
-		if state.pluginOnly {
-			desired = eval.PluginOnly
-		}
-		if state.sent && accounts.EqualIssues(state.last, desired) {
-			return
-		}
+func (s *Service) reportIssues(ctx context.Context, client *kitshn.Client, cardID string, issues []kitshn.CardIssue) bool {
+	send := func(list []kitshn.CardIssue) error {
 		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := client.ReportCardIssues(reqCtx, target.cardID, desired)
-		cancel()
-		if err == nil {
-			state.sent = true
-			state.last = desired
-			return
-		}
-		var refused kitshn.RefusedError
-		if !state.pluginOnly && errors.As(err, &refused) && hasAccountIssue(desired) && isNoAccountsRefusal(refused.Reason) {
-			state.pluginOnly = true
-			continue
-		}
-		// A lost reply may have applied the replacement. Resend even if
-		// the next evaluation matches the previous acknowledged list.
-		state.sent = false
-		return
+		defer cancel()
+		return client.ReportCardIssues(reqCtx, cardID, list)
 	}
-}
-
-func hasAccountIssue(issues []kitshn.CardIssue) bool {
-	for _, issue := range issues {
-		if strings.HasPrefix(issue.Kind, "accounts.") {
-			return true
-		}
+	err := send(issues)
+	if refused := (kitshn.RefusedError{}); errors.As(err, &refused) && strings.Contains(strings.ToLower(refused.Reason), "no accounts") {
+		// The card does not show accounts yet, so kitshn takes only the issues of this plugin.
+		err = send(accounts.WithoutSlots(issues))
 	}
-	return false
+	return err == nil
 }
 
-func isNoAccountsRefusal(reason string) bool {
-	return strings.Contains(strings.ToLower(reason), "no accounts")
-}
-
-func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, link string) error {
+func (s *Service) apply(_ context.Context, parts placement.Parts, machineID string) error {
 	state, err := placement.Parse(parts)
 	if err != nil {
 		return err
 	}
-	if err := state.ValidateFor(machineID); err != nil {
-		return err
-	}
-	cardID := ""
-	if state.Role == "client" && link != "" {
-		cardID = s.peerCardID(state.PreferredMachine)
-	}
-	if s.configured && state == s.lastState && link == s.lastLink && cardID == s.lastCardID && machineID == s.machineID {
+	if s.configured && state == s.lastState && machineID == s.machineID {
 		return nil
 	}
 	if !state.Enabled {
-		// Disabled placement stops sharing/routing; local Claude can keep using
-		// its independently supervised core, including after a cached restart.
+		// Disabled placement stops the gateway; local Claude keeps using its independently supervised core,
+		// including after a cached restart.
 		var clientErr error
-		if s.corePort > 0 && s.corePort <= 65535 {
-			if err := configureClient(s.clientPath, s.dataDir, fmt.Sprintf("http://127.0.0.1:%d", s.corePort)); err != nil {
-				clientErr = err
-			}
+		if port := s.corePort.Load(); port > 0 && port <= 65535 {
+			clientErr = configureClient(s.clientPath, s.dataDir, fmt.Sprintf("http://127.0.0.1:%d", port))
 		}
 		s.stop()
-		s.lastState, s.lastLink, s.lastCardID, s.configured = state, link, cardID, true
+		s.lastState, s.configured = state, clientErr == nil
 		s.lastParts, s.machineID = parts, machineID
 		s.remember(parts, machineID)
-		if clientErr != nil {
-			s.configured = false
-		}
 		return clientErr
 	}
-	config := gateway.Config{Mode: "router", Listen: fmt.Sprintf("127.0.0.1:%d", state.ListenPort), LocalURL: fmt.Sprintf("http://127.0.0.1:%d", state.ProxyPort), KeyFile: filepath.Join(s.dataDir, "client-key")}
-	var handler http.Handler
-	var router *gateway.Gateway
-	if state.Role == "publish" {
-		config.Mode, config.KeyFile = "guard", ""
-		handler, err = gateway.NewPublisher(config, filepath.Join(s.dataDir, "client-key"), s.access)
-	} else {
-		if cardID != "" {
-			config.LinkSocket, config.PreferredMachine, config.CardID, config.ProbeIntervalSeconds = link, state.PreferredMachine, cardID, state.ProbeIntervalSeconds
-		}
-		router, err = gateway.NewWithAccess(config, s.access)
-		handler = router
+	config := gateway.Config{
+		Listen:   fmt.Sprintf("127.0.0.1:%d", state.ListenPort),
+		LocalURL: fmt.Sprintf("http://127.0.0.1:%d", state.ProxyPort),
+		KeyFile:  filepath.Join(s.dataDir, "client-key"),
 	}
+	handler, err := gateway.New(config, s.access)
 	if err != nil {
 		return err
+	}
+	handler.OnlyClaude = func(ctx context.Context) bool {
+		list, err := s.core.Accounts(ctx)
+		return err == nil && !slices.ContainsFunc(list, func(account core.Account) bool { return account.Provider != "claude" })
 	}
 	var listener net.Listener
 	if s.server == nil || s.listenAddr != config.Listen {
@@ -749,11 +725,7 @@ func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, l
 			return errors.New("cannot bind proxy listener; another service may use the port")
 		}
 	}
-	baseURL := "http://" + config.Listen
-	if state.Role == "publish" {
-		baseURL = config.LocalURL
-	}
-	if err := configureClient(s.clientPath, s.dataDir, baseURL); err != nil {
+	if err := configureClient(s.clientPath, s.dataDir, "http://"+config.Listen); err != nil {
 		if listener != nil {
 			_ = listener.Close()
 		}
@@ -773,17 +745,9 @@ func (s *Service) apply(ctx context.Context, parts placement.Parts, machineID, l
 			}
 		}()
 	}
-	if s.probeStop != nil {
-		s.probeStop()
-	}
 	s.handler.Store(&handlerBox{handler})
-	if router != nil {
-		probeContext, cancel := context.WithCancel(ctx)
-		s.probeStop = cancel
-		go router.RunProbes(probeContext)
-	}
-	s.lastState, s.lastLink, s.lastCardID, s.configured = state, link, cardID, true
-	s.corePort = state.ProxyPort
+	s.corePort.Store(int64(state.ProxyPort))
+	s.lastState, s.configured = state, true
 	s.lastParts, s.machineID = parts, machineID
 	s.remember(parts, machineID)
 	return nil
@@ -798,6 +762,8 @@ func (s *Service) remember(parts placement.Parts, machineID string) {
 }
 
 func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
+	s.calls.RLock()
+	defer s.calls.RUnlock()
 	if box := s.handler.Load(); box != nil {
 		box.handler.ServeHTTP(w, r)
 	} else {
@@ -806,10 +772,6 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) stop() {
-	if s.probeStop != nil {
-		s.probeStop()
-		s.probeStop = nil
-	}
 	if s.server != nil {
 		_ = s.server.Close()
 		s.server, s.listener = nil, nil

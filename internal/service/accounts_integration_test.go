@@ -3,13 +3,16 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"os"
+	"errors"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Yarden-zamir/claude-proxy/internal/accounts"
+	"github.com/Yarden-zamir/claude-proxy/internal/core"
 	"github.com/Yarden-zamir/claude-proxy/internal/kitshn"
 	"github.com/Yarden-zamir/claude-proxy/internal/testsocket"
 )
@@ -23,8 +26,32 @@ type accountRequest struct {
 	Frame                                 []byte
 	Error                                 json.RawMessage
 	OK                                    bool
-	Data                                  struct{ Removed int }
+	Data                                  struct {
+		Removed   int
+		Providers []accounts.Provider
+	}
 }
+
+type memoryCore struct {
+	mu   sync.Mutex
+	list []core.Account
+}
+
+func (m *memoryCore) set(list ...core.Account) { m.mu.Lock(); m.list = list; m.mu.Unlock() }
+
+func (m *memoryCore) Accounts(context.Context) ([]core.Account, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.list), nil
+}
+func (m *memoryCore) Remove(context.Context, string) error { m.set(); return nil }
+func (m *memoryCore) StartLogin(context.Context, string, string) (core.Login, error) {
+	return core.Login{}, errors.New("no sign-in in this test")
+}
+func (m *memoryCore) LoginDone(context.Context, string) (bool, error)        { return false, nil }
+func (m *memoryCore) Callback(context.Context, string, string, string) error { return nil }
+func (m *memoryCore) Running(context.Context) (int, error)                   { return 0, nil }
+func (m *memoryCore) CancelLogin(context.Context, string) error              { return nil }
 
 func TestManagedAccountsConnection(t *testing.T) {
 	dir := t.TempDir()
@@ -33,6 +60,8 @@ func TestManagedAccountsConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.clientPath = filepath.Join(dir, "settings.json")
+	fake := &memoryCore{}
+	s.core = fake
 	ln, path := testsocket.Listen(t)
 	t.Setenv("KITSHN_PLUGINS_SOCKET", path)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -84,7 +113,7 @@ func TestManagedAccountsConnection(t *testing.T) {
 				if kind == "" && len(issues) == 0 {
 					return
 				}
-				if len(issues) != 1 || issues[0].Kind != kind || issues[0].Since <= 0 || (kind == "accounts.logged_out" && issues[0].SlotID != "claude") {
+				if len(issues) != 1 || issues[0].Kind != kind || issues[0].Since <= 0 || issues[0].SlotID != "" {
 					t.Fatalf("got %+v want %s", issues, kind)
 				}
 			}
@@ -98,8 +127,8 @@ func TestManagedAccountsConnection(t *testing.T) {
 				}
 			}
 			var declarations []kitshn.IssueDecl
-			if reg.Version != "4.8.0" || reg.Plugin != "claude-proxy" || !reflect.DeepEqual(modes, map[string]string{"claude-proxy.deploy": "call", "claude-proxy.login": "session", "claude-proxy.logout": "call"}) ||
-				!reflect.DeepEqual(reg.AuthOrigins, []string{"https://claude.ai", "https://auth.openai.com"}) || json.Unmarshal(reg.Issues, &declarations) != nil || len(declarations) != 2 || declarations[0].Kind != accounts.IssuePoolEmpty || declarations[1].Kind != accounts.IssueCoreUnreachable {
+			if reg.Version != "4.8.0" || reg.Plugin != "claude-proxy" || !reflect.DeepEqual(modes, map[string]string{"claude-proxy.deploy": "call", "claude-proxy.accounts": "call", "claude-proxy.login": "session", "claude-proxy.logout": "call"}) ||
+				!reflect.DeepEqual(reg.AuthOrigins, accounts.SignInOrigins()) || json.Unmarshal(reg.Issues, &declarations) != nil || !reflect.DeepEqual(declarations, accounts.IssueKinds) {
 				t.Fatal("unexpected manifest")
 			}
 			reply(reg, map[string]any{"protocol": "4.8.0"})
@@ -124,7 +153,7 @@ func TestManagedAccountsConnection(t *testing.T) {
 			checkIssue(req, fakeCardID, "accounts.logged_out")
 			send(map[string]any{"type": "reply", "id": req.ID, "ok": false, "error": "the card keeps no accounts"})
 			req = read("card-issue")
-			checkIssue(req, fakeCardID, accounts.IssuePoolEmpty)
+			checkIssue(req, fakeCardID, accounts.IssueNoAccounts)
 			reply(req, nil)
 			send(map[string]any{"type": "grants-changed", "cardIds": []string{fakeCardID}})
 			req = read("card-issue")
@@ -142,7 +171,7 @@ func TestManagedAccountsConnection(t *testing.T) {
 					Kind, Message string
 					Code          int
 				}
-				if json.Unmarshal(frame.Payload, &body) != nil || (channel == kitshn.ChannelStdout && (body.Kind != "error" || body.Message != "local CLIProxyAPI binary is missing on this machine")) || (channel == kitshn.ChannelExit && body.Code != 1) {
+				if json.Unmarshal(frame.Payload, &body) != nil || (channel == kitshn.ChannelStdout && (body.Kind != "error" || body.Message != "no sign-in in this test")) || (channel == kitshn.ChannelExit && body.Code != 1) {
 					t.Fatal("login was not dispatched to the account manager")
 				}
 			}
@@ -150,17 +179,19 @@ func TestManagedAccountsConnection(t *testing.T) {
 				t.Fatal("bad login close")
 			}
 			reply(req, nil)
-			if err := os.MkdirAll(s.authDir, 0700); err != nil {
-				t.Fatal(err)
-			}
-			file := filepath.Join(s.authDir, "pool.json")
-			if err := os.WriteFile(file, []byte(`{"type":"claude"}`), 0600); err != nil {
-				t.Fatal(err)
-			}
+			fake.set(core.Account{ID: "pool.json", Provider: "claude", Email: "a@example.com"})
 			s.issueTrigger <- struct{}{}
 			req = read("card-issue")
 			checkIssue(req, fakeCardID, "")
 			reply(req, nil)
+			send(map[string]any{"type": "op", "id": "list", "op": accounts.ListOp, "cardId": fakeCardID, "input": map[string]string{"cardId": fakeCardID}})
+			if msg := read("result"); !msg.OK || len(msg.Data.Providers) == 0 || len(msg.Data.Providers[0].Accounts) != 1 || msg.Data.Providers[0].Accounts[0].Name != "a@example.com" {
+				t.Fatalf("the list lost the account: %+v", msg.Data)
+			}
+			send(map[string]any{"type": "op", "id": "other", "op": accounts.ListOp, "cardId": "other", "input": map[string]string{}})
+			if msg := read("result"); msg.OK {
+				t.Fatal("listed the accounts for another card")
+			}
 			send(map[string]any{"type": "op", "id": "logout", "op": accounts.LogoutOp, "cardId": fakeCardID, "input": input})
 			var result, reported bool
 			for i := 0; i < 2; i++ {
@@ -173,12 +204,11 @@ func TestManagedAccountsConnection(t *testing.T) {
 					reply(msg, nil)
 				}
 			}
-			if _, err := os.Stat(file); !os.IsNotExist(err) || !result || !reported {
+			if left, _ := fake.Accounts(ctx); len(left) != 0 || !result || !reported {
 				t.Fatal("logout did not remove and report")
 			}
 			// A replacement card needs its own report, even when health is unchanged.
-			send(map[string]any{"type": "reach-changed", "peers": []any{}})
-			reply(read("expose"), nil)
+			send(map[string]any{"type": "state", "blob": map[string]any{"machine": map[string]any{"enabled": false}}})
 			req = read("call-op")
 			send(map[string]any{"type": "reply", "id": req.ID, "ok": false, "code": "not-found", "error": "gone"})
 			req = read("call-op")

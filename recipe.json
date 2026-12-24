@@ -29,5 +29,30 @@
       "coreService": "T3 Claude Local Proxy",
       "suffix": ".exe"
     }
-  }
+  },
+  "providers": [
+    {
+      "id": "claude",
+      "label": "Claude",
+      "signIn": "https://claude.ai",
+      "limits": [
+        { "label": "5 hours", "used": "Anthropic-Ratelimit-Unified-5h-Utilization", "full": 1, "resets": "Anthropic-Ratelimit-Unified-5h-Reset" },
+        { "label": "7 days", "used": "Anthropic-Ratelimit-Unified-7d-Utilization", "full": 1, "resets": "Anthropic-Ratelimit-Unified-7d-Reset" }
+      ]
+    },
+    {
+      "id": "codex",
+      "label": "ChatGPT",
+      "signIn": "https://auth.openai.com",
+      "limits": [
+        { "label": "Short window", "used": "X-Codex-Primary-Used-Percent", "full": 100, "resets": "X-Codex-Primary-Reset-At" },
+        { "label": "Long window", "used": "X-Codex-Secondary-Used-Percent", "full": 100, "resets": "X-Codex-Secondary-Reset-At" }
+      ]
+    },
+    { "id": "antigravity", "label": "Google Antigravity", "signIn": "https://accounts.google.com" },
+    { "id": "copilot", "label": "GitHub Copilot", "signIn": "https://github.com" },
+    { "id": "xai", "label": "Grok", "signIn": "https://accounts.x.ai" },
+    { "id": "devin", "label": "Devin", "signIn": "https://app.devin.ai" },
+    { "id": "meta", "label": "Meta AI", "signIn": "https://auth.meta.com" }
+  ]
 }
