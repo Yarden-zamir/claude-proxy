@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -53,7 +54,7 @@ func TestTurnsTheManagementAPIOnOnceAndReadsAccounts(t *testing.T) {
 		t.Fatalf("%+v %v", list, err)
 	}
 	info, err := os.Stat(filepath.Join(client.DataDir, KeyFile))
-	if err != nil || info.Mode().Perm()&0077 != 0 {
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
 		t.Fatalf("the management key is not private: %v %v", info, err)
 	}
 	config, _ := os.ReadFile(filepath.Join(client.DataDir, "config.yaml"))
@@ -62,14 +63,37 @@ func TestTurnsTheManagementAPIOnOnceAndReadsAccounts(t *testing.T) {
 	}
 }
 
+type counted struct {
+	next http.RoundTripper
+	sent *int
+}
+
+func (c counted) RoundTrip(r *http.Request) (*http.Response, error) {
+	*c.sent++
+	return c.next.RoundTrip(r)
+}
+
 func TestNeverReplacesAManagementKeyOfSomebodyElse(t *testing.T) {
 	const config = "management:\n  allow-remote: false\n  secret-key: \"theirs\"\n"
-	client := watchedCore(t, config, nil)
-	if _, err := client.Accounts(context.Background()); !errors.Is(err, ErrKey) {
-		t.Fatalf("got %v", err)
+	client := watchedCore(t, config, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"files":[]}`)) })
+	sent := 0
+	client.HTTP.Transport = counted{client.HTTP.Transport, &sent}
+	for range 10 {
+		if _, err := client.Accounts(context.Background()); !errors.Is(err, ErrKey) {
+			t.Fatalf("got %v", err)
+		}
+	}
+	if sent != 1 {
+		t.Fatalf("sent a wrong key %d times, and the core locks the machine out after 5", sent)
 	}
 	if now, _ := os.ReadFile(filepath.Join(client.DataDir, "config.yaml")); string(now) != config {
 		t.Fatalf("changed the config:\n%s", now)
+	}
+	if err := os.WriteFile(filepath.Join(client.DataDir, KeyFile), []byte("theirs"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Accounts(context.Background()); err != nil {
+		t.Fatalf("the right key does not work at once: %v", err)
 	}
 }
 
@@ -88,7 +112,7 @@ func TestEnableManagementEditsOnlyItsOwnLine(t *testing.T) {
 			t.Errorf("got:\n%s\nwant:\n%s", got, after)
 		}
 	}
-	for _, refused := range []string{"management: {allow-remote: false}\n", "remote-management:\n  secret-key: \"\"\n"} {
+	for _, refused := range []string{"management: {allow-remote: false}\n", "{\"port\": 1}\n", "remote-management:\n  secret-key: \"\"\n"} {
 		path := filepath.Join(t.TempDir(), "config.yaml")
 		_ = os.WriteFile(path, []byte(refused), 0600)
 		if enableManagement(path, "K") == nil {

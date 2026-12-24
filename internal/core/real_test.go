@@ -72,6 +72,9 @@ func TestRealCore(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "auth", "claude-fixture.json")); !os.IsNotExist(err) {
 		t.Error("the account file is still there")
 	}
+	if running, err := client.Running(ctx); err != nil || running != 0 {
+		t.Errorf("running calls: %d %v", running, err)
+	}
 	for _, provider := range recipe.Providers() {
 		login, err := client.StartLogin(ctx, provider.ID, "")
 		if err != nil {

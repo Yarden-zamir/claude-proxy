@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,6 +75,11 @@ var pluginManifest = kitshn.Manifest{
 
 const defaultIssuePollInterval = 60 * time.Second
 
+type managedCore interface {
+	accounts.Core
+	Running(context.Context) (int, error)
+}
+
 type cachedPlacement struct {
 	MachineID string          `json:"machineId"`
 	Parts     placement.Parts `json:"parts"`
@@ -111,11 +117,12 @@ type Service struct {
 	// calls is held by every model call. A core update takes it, so it waits for a moment without calls, and calls
 	// that arrive meanwhile wait for the new core.
 	calls         sync.RWMutex
-	core          accounts.Core
+	core          managedCore
 	issueInterval time.Duration
 	issueTrigger  chan struct{}
-	// coreProblem says why the last core update failed.
-	coreProblem atomic.Pointer[string]
+	// coreProblem says why the last core update failed, and settingsProblem why kitshn's settings do not apply.
+	coreProblem, settingsProblem atomic.Pointer[string]
+	background                   sync.WaitGroup
 }
 
 func New(dataDir, kitshnCLI string) (*Service, error) {
@@ -182,17 +189,24 @@ func (s *Service) updateCore(ctx context.Context) {
 	updater.Restart = s.RestartCore
 	updater.Answers = func(ctx context.Context) bool {
 		_, err := s.core.Accounts(ctx)
-		return !errors.Is(err, core.ErrUnreachable)
+		return err == nil || errors.Is(err, core.ErrKey) // An unknown key is no fault of the new core.
 	}
 	updater.Idle = func(ctx context.Context) (func(), error) {
-		for !s.calls.TryLock() {
+		for deadline := time.Now().Add(24 * time.Hour); time.Now().Before(deadline); {
+			if s.calls.TryLock() {
+				// Apps that call the core directly do not hold the lock, so the core counts too.
+				if running, err := s.core.Running(ctx); err == nil && running == 0 {
+					return s.calls.Unlock, nil
+				}
+				s.calls.Unlock()
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-time.After(time.Second):
 			}
 		}
-		return s.calls.Unlock, nil
+		return nil, errors.New("no moment without calls in 24 hours")
 	}
 	for wait := time.Minute; ; wait = min(2*wait, time.Hour) {
 		version, err := updater.Update(ctx)
@@ -280,6 +294,10 @@ func validCardID(value string) bool {
 
 func (s *Service) Run(ctx context.Context) error {
 	defer s.stop()
+	// A core update that already swaps the binary ends before the process does.
+	defer s.background.Wait()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	// This is an availability cache, never an access grant. A publisher still
 	// rejects all calls until the live daemon verifies the visitor.
 	if data, err := os.ReadFile(filepath.Join(s.dataDir, "placement-cache.json")); err == nil {
@@ -290,7 +308,11 @@ func (s *Service) Run(ctx context.Context) error {
 			}
 		}
 	}
-	go s.updateCore(ctx)
+	s.background.Add(1)
+	go func() {
+		defer s.background.Done()
+		s.updateCore(ctx)
+	}()
 	delay := time.Second
 	for ctx.Err() == nil {
 		if err := s.connected(ctx); err != nil && ctx.Err() == nil {
@@ -485,6 +507,11 @@ func (s *Service) logOnce(line string) {
 
 func (s *Service) sync(ctx context.Context, client *kitshn.Client, parts placement.Parts, machineID string) error {
 	applyErr := s.apply(ctx, parts, machineID)
+	s.settingsProblem.Store(nil)
+	if applyErr != nil {
+		text := applyErr.Error()
+		s.settingsProblem.Store(&text)
+	}
 	return errors.Join(applyErr, s.report(ctx, client))
 }
 
@@ -604,6 +631,9 @@ func (s *Service) startIssueReporter(ctx context.Context, client *kitshn.Client,
 				now := time.Now()
 				list, err := accounts.List(ctx, s.core, now)
 				issues := accounts.Issues(list, err, now)
+				if problem := s.settingsProblem.Load(); problem != nil {
+					issues = append(issues, kitshn.CardIssue{Kind: accounts.IssueSettings, Severity: "critical", Detail: *problem})
+				}
 				if problem := s.coreProblem.Load(); problem != nil {
 					issues = append(issues, kitshn.CardIssue{Kind: accounts.IssueUpdate, Severity: "warning", Detail: *problem})
 				}
@@ -676,6 +706,10 @@ func (s *Service) apply(_ context.Context, parts placement.Parts, machineID stri
 	handler, err := gateway.New(config, s.access)
 	if err != nil {
 		return err
+	}
+	handler.OnlyClaude = func(ctx context.Context) bool {
+		list, err := s.core.Accounts(ctx)
+		return err == nil && !slices.ContainsFunc(list, func(account core.Account) bool { return account.Provider != "claude" })
 	}
 	var listener net.Listener
 	if s.server == nil || s.listenAddr != config.Listen {

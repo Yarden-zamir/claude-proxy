@@ -49,9 +49,10 @@ The card of the machine offers these ops. All of them need `control` on the card
 | --- | --- | --- |
 | `claude-proxy.accounts` | `cardId` | Lists every provider and its accounts: name, state, limits and reset times |
 | `claude-proxy.login` | `cardId`, `slotId`, `accountId`? | Adds an account. With `accountId`, only that account can sign in again |
-| `claude-proxy.logout` | `cardId`, `slotId`, `accountId`? | Removes one account, or every account of the provider |
+| `claude-proxy.logout` | `cardId`, `slotId`, `accountId`? | Removes one account. `accountId` is needed when the provider has several |
 
-An account is `ready`, `limited` (with the time it works again), `sign_in` or `off`. The provider counts the use of an
+An account is `ready`, `limited` (with the time it works again), `failing`, `sign_in` or `off`. A ready account can name
+single models that are at their limit. The provider counts the use of an
 account on every machine, so two machines with the same account see the same limits. Each sees them as of its own last
 call.
 
@@ -62,7 +63,8 @@ The gateway looks at the accounts every minute and reports to kitshn Health when
 
 - an account needs a new sign-in, or nobody is signed in,
 - every account of a provider is at its limit, and until when,
-- CLIProxyAPI does not answer, or could not be updated.
+- CLIProxyAPI does not answer, or could not be updated,
+- the settings from kitshn do not apply.
 
 These reports name no email address. The list of accounts does, and only the answer to a caller with `control` holds it.
 
@@ -70,18 +72,26 @@ The gateway uses the management API of CLIProxyAPI. When that API is off, the ga
 `<data dir>/management-key` and adds it to `config.yaml`, which the core reads without a restart. When the core already
 has a management key, put the same key in that file.
 
+CLIProxyAPI picks an account by the name of the model. GitHub Copilot and Google Antigravity also serve models named
+`claude-…`, so with such an account signed in, a Claude call can go to it.
+
 ## When the network goes away
 
 A change of VPN takes DNS away for some seconds. The gateway then waits and sends the request again, for up to 23
-seconds, but only while the request provably reached no provider: the core refused the connection, or it says that it
-could not look up or connect to the provider. It never repeats a request that may have arrived. If the network stays
-away, the answer is `503` and names the network as the cause.
+seconds in total. While the core itself is away, nothing was sent, so the gateway tries until it is back. When the core
+says that it could not connect to the provider, the gateway waits until this machine reaches the provider and then sends
+the request once more. It sends no other failed request again. If the network stays away, the answer is `503` and names
+the network as the cause.
+
+CLIProxyAPI tries several accounts itself and reports only the last failure. So in a rare case a provider gets the same
+prompt twice: one account loses its connection after sending, and the next one finds no network.
 
 ## Access
 
 - A local app presents the client key of the machine, in `x-api-key` or as a bearer token.
 - A local app with a kitshn identity presents `X-Kitshn-Attest` for the audience `accounts:<cardId>`. It needs
-  `accounts.use.claude` on the card, and loses a running answer when that access ends.
+  `accounts.use.claude` on the card, and loses a running answer when that access ends. It is refused while another
+  provider is signed in, because Copilot and Antigravity also serve Claude models.
 
 Only model calls pass the gateway. The management API of the core stays closed to its callers.
 
@@ -133,6 +143,7 @@ To roll back, set `release` to an older tag in the recipe.
 the installed core. For another version it downloads the official archive, checks it against
 [`checksums.txt`](third_party/cliproxyapi/checksums.txt) and your `config.yaml`, and waits for a moment without calls.
 Calls that arrive during the swap wait. If the new core does not answer, the previous one comes back and Health says so.
+The next start finishes an update that a crash interrupted.
 
 To move to a new core version, change `core.version`, replace `checksums.txt` with the `checksums.txt` of that release,
 and run the test above.

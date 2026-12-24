@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -119,7 +120,7 @@ func TestAFailedUpdateLeavesTheOldCoreRunning(t *testing.T) {
 			u.Idle = func(context.Context) (func(), error) { return nil, context.Canceled }
 		}, ""},
 		"does not answer": {script("2.0.0", "0"), func(u *Updater) {
-			u.Patience = 10 * time.Millisecond
+			u.Patience = time.Second
 			u.Answers = func(ctx context.Context) bool {
 				running, _ := version(context.Background(), u.Path)
 				return running == "1.0.0"
@@ -136,13 +137,49 @@ func TestAFailedUpdateLeavesTheOldCoreRunning(t *testing.T) {
 	}
 }
 
+// A gateway that ends during the swap leaves these states behind.
+func TestTheNextStartFinishesABrokenUpdate(t *testing.T) {
+	old, next := script("1.0.0", "0"), script("2.0.0", "0")
+	for name, test := range map[string]struct {
+		core, previous string
+		works          bool
+		runs           string
+		fails          bool
+	}{
+		"before the swap":   {old, "", true, "2.0.0", false},
+		"between renames":   {"", old, true, "1.0.0", true},
+		"new core answers":  {next, old, true, "2.0.0", false},
+		"new core is stuck": {next, old, false, "1.0.0", true},
+	} {
+		u, _ := fixture(t, next)
+		u.Patience = time.Second
+		u.Answers = func(context.Context) bool {
+			running, _ := version(context.Background(), u.Path)
+			return test.works || running == "1.0.0"
+		}
+		_ = os.Remove(u.Path)
+		for path, text := range map[string]string{u.Path: test.core, u.Path + ".previous": test.previous, u.mark(): "2.0.0"} {
+			if text != "" {
+				if err := os.WriteFile(path, []byte(text), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		_, err := u.Update(context.Background())
+		running, _ := version(context.Background(), u.Path)
+		if (err != nil) != test.fails || running != test.runs || strings.Contains(files(t, u), "unproven") {
+			t.Errorf("%s: %v, runs %q, files %s", name, err, running, files(t, u))
+		}
+	}
+}
+
 func TestTheRecipeHasAChecksumForEveryBuild(t *testing.T) {
 	manifest, err := recipe.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, target := range [][2]string{{"darwin", "arm64"}, {"linux", "amd64"}, {"linux", "arm64"}, {"windows", "amd64"}} {
-		if name := archiveName(manifest.Core.Version, target[0], target[1]); !strings.Contains(recipe.Checksums, "  "+name+"\n") {
+		if name := archiveName(manifest.Core.Version, target[0], target[1]); !slices.Contains(strings.Fields(recipe.Checksums), name) {
 			t.Errorf("no checksum of %s", name)
 		}
 	}

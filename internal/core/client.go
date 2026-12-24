@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,6 +31,12 @@ type Client struct {
 	// Port returns the loopback port of the core, which a placement change can move.
 	Port func() int
 	HTTP *http.Client
+
+	// refused is a key that the core did not take. The core locks this machine out after a few wrong keys, for every
+	// caller, so a refused key is not sent again until the file changes or an hour passes.
+	mu        sync.Mutex
+	refused   string
+	refusedAt time.Time
 }
 
 func New(dataDir string, port func() int) *Client {
@@ -58,6 +65,25 @@ type Account struct {
 		ObservedAt time.Time         `json:"observed_at"`
 		Signals    map[string]string `json:"signals"`
 	} `json:"quota"`
+	Cooldowns []struct {
+		Model  string    `json:"model_key"`
+		Until  time.Time `json:"retry_at"`
+		Reason string    `json:"reason"`
+	} `json:"cooldowns"`
+}
+
+// Running returns the number of model calls that the core works on now, whoever sent them.
+func (c *Client) Running(ctx context.Context) (int, error) {
+	var answer struct {
+		Count *int `json:"in_flight"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/observability/requests/in-flight", nil, nil, &answer); err != nil {
+		return 0, err
+	}
+	if answer.Count == nil {
+		return 0, errors.New("the local CLIProxyAPI does not count its calls")
+	}
+	return *answer.Count, nil
 }
 
 func (c *Client) Accounts(ctx context.Context) ([]Account, error) {
@@ -140,7 +166,18 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 	if err != nil {
 		return err
 	}
+	c.mu.Lock()
+	blocked := c.refused == key && time.Since(c.refusedAt) < time.Hour
+	c.mu.Unlock()
+	if blocked {
+		return ErrKey
+	}
 	err = c.send(ctx, key, method, path, query, body, into)
+	if errors.Is(err, ErrKey) {
+		c.mu.Lock()
+		c.refused, c.refusedAt = key, time.Now()
+		c.mu.Unlock()
+	}
 	if !errors.Is(err, errDisabled) {
 		return err
 	}

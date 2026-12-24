@@ -88,7 +88,7 @@ func signals(at time.Time, pairs ...string) func(*core.Account) {
 }
 
 func TestListShowsWhoIsSignedInAndHowMuchIsLeft(t *testing.T) {
-	limited := account("full", "claude", func(a *core.Account) { a.QuotaBlocked, a.RetryAfter = true, now.Add(time.Hour) })
+	limited := account("full", "claude", func(a *core.Account) { a.Unavailable, a.QuotaBlocked, a.RetryAfter = true, true, now.Add(time.Hour) })
 	fake := &fakeCore{accounts: []core.Account{
 		account("a", "claude", signals(now.Add(-time.Minute),
 			"Anthropic-Ratelimit-Unified-5h-Utilization", "0.42", "Anthropic-Ratelimit-Unified-5h-Reset", "1798117200",
@@ -131,12 +131,29 @@ func TestListShowsWhoIsSignedInAndHowMuchIsLeft(t *testing.T) {
 	}
 }
 
+func TestAModelAtItsLimitDoesNotStopTheAccount(t *testing.T) {
+	var stored core.Account
+	raw := `{"name":"a.json","provider":"claude","email":"a@example.com","quota_blocked":true,"unavailable":false,"cooldowns":[
+		{"scope":"model","model_key":"claude-opus-5-6","retry_at":"2026-12-24T13:00:00Z","reason":"quota"},
+		{"scope":"model","model_key":"claude-old","retry_at":"2026-12-24T11:00:00Z","reason":"quota"},
+		{"scope":"model","model_key":"claude-broken","retry_at":"2026-12-24T13:00:00Z","reason":"server_error"}]}`
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := List(context.Background(), &fakeCore{accounts: []core.Account{stored}}, now)
+	got := list[0].Accounts[0]
+	if got.State != Ready || !slices.Equal(got.Models, []Model{{"claude-opus-5-6", now.Add(time.Hour).UnixMilli()}}) || len(Issues(list, nil, now)) != 0 {
+		t.Fatalf("%+v", got)
+	}
+}
+
 func TestIssues(t *testing.T) {
 	limited := func(until time.Duration) func(*core.Account) {
-		return func(a *core.Account) { a.QuotaBlocked, a.RetryAfter = true, now.Add(until) }
+		return func(a *core.Account) { a.Unavailable, a.QuotaBlocked, a.RetryAfter = true, true, now.Add(until) }
 	}
 	signIn := func(a *core.Account) { a.SignInNeeded = true }
 	off := func(a *core.Account) { a.Disabled = true }
+	failing := func(a *core.Account) { a.Unavailable = true }
 	for name, test := range map[string]struct {
 		accounts []core.Account
 		want     string
@@ -144,12 +161,13 @@ func TestIssues(t *testing.T) {
 		"ready":              {[]core.Account{account("a", "claude", nil)}, ""},
 		"one of two limited": {[]core.Account{account("a", "claude", nil), account("b", "claude", limited(time.Hour))}, ""},
 		"all limited": {[]core.Account{account("a", "claude", limited(3*time.Hour)), account("b", "claude", limited(time.Hour))},
-			"claude-proxy.limit_reached/claude: Claude: every account is at its limit until Thu 24 Dec 13:00 UTC"},
+			"claude-proxy.limit_reached/claude: Claude: every working account is at its limit until Thu 24 Dec 13:00 UTC"},
 		"one needs sign-in":   {[]core.Account{account("a", "claude", nil), account("b", "claude", signIn)}, "accounts.error/claude: Claude: 1 of 2 accounts need a new sign-in"},
 		"all need sign-in":    {[]core.Account{account("a", "codex", signIn), account("b", "claude", nil)}, "accounts.logged_out/codex: ChatGPT: every account needs a new sign-in"},
+		"one fails":           {[]core.Account{account("a", "claude", nil), account("b", "claude", failing)}, "accounts.error/claude: Claude: 1 of 2 accounts do not work now"},
 		"nobody":              {nil, "accounts.logged_out/: Nobody is signed in on this machine"},
 		"only switched off":   {[]core.Account{account("a", "claude", off)}, "accounts.logged_out/: Nobody is signed in on this machine"},
-		"limited and expired": {[]core.Account{account("a", "claude", limited(-time.Hour))}, "claude-proxy.limit_reached/claude: Claude: every account is at its limit"},
+		"limited and expired": {[]core.Account{account("a", "claude", limited(-time.Hour))}, "claude-proxy.limit_reached/claude: Claude: every working account is at its limit"},
 	} {
 		list, _ := List(context.Background(), &fakeCore{accounts: test.accounts}, now)
 		var got []string
@@ -204,7 +222,8 @@ func TestLogoutRemovesExactlyWhatWasNamed(t *testing.T) {
 		fails    bool
 	}{
 		{"claude", "a.json", &card, 2, false},
-		{"claude", "", &card, 1, false},
+		{"claude", "", &card, 3, true}, // Two accounts match.
+		{"codex", "", &card, 2, false},
 		{"claude", "c.json", &card, 3, true}, // An account of another provider.
 		{"claude", "../a.json", &card, 3, true},
 		{"nope", "", &card, 3, true},

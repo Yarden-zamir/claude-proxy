@@ -18,6 +18,8 @@ import (
 	"github.com/Yarden-zamir/claude-proxy/internal/kitshn"
 )
 
+var onlyClaudeAccounts = true
+
 const testKey = "synthetic-client-key"
 
 func start(t *testing.T, core http.Handler, access attestedAccess) *httptest.Server {
@@ -40,9 +42,18 @@ func startAt(t *testing.T, core string, access attestedAccess) *httptest.Server 
 	if err != nil {
 		t.Fatal(err)
 	}
+	g.OnlyClaude = func(context.Context) bool { return onlyClaudeAccounts }
 	server := httptest.NewServer(g)
 	t.Cleanup(server.Close)
 	return server
+}
+
+// online sets whether the machine reaches a provider again.
+func online(t *testing.T, answer func(host, address string) bool) {
+	t.Helper()
+	saved := reachable
+	reachable = func(_ context.Context, host, address string) bool { return answer(host, address) }
+	t.Cleanup(func() { reachable = saved })
 }
 
 func call(t *testing.T, server *httptest.Server, method, path, body string, headers map[string]string) (int, string, http.Header) {
@@ -132,35 +143,50 @@ var unreachedAnswers = []string{
 	`{"error":"dial tcp 160.79.104.10:443: i/o timeout"}`,
 }
 
-func TestWaitsUntilTheNetworkReturns(t *testing.T) {
+func TestWaitsUntilTheNetworkReturnsThenSendsOnce(t *testing.T) {
 	for _, answer := range unreachedAnswers {
-		var tries atomic.Int32
+		var tries, looks atomic.Int32
+		online(t, func(host, address string) bool {
+			if host != "api.anthropic.com" && address != "160.79.104.10:443" {
+				t.Errorf("looked for %q %q", host, address)
+			}
+			return looks.Add(1) == 3
+		})
 		server := start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
 			if string(body) != "prompt" {
 				t.Errorf("a new try lost the request: %q", body)
 			}
-			if tries.Add(1) < 3 {
+			if tries.Add(1) == 1 {
 				w.WriteHeader(500)
 				_, _ = io.WriteString(w, answer)
 				return
 			}
 			_, _ = io.WriteString(w, "answer")
 		}), nil)
-		if status, body, _ := call(t, server, "POST", "/v1/messages", "prompt", nil); status != 200 || body != "answer" || tries.Load() != 3 {
+		if status, body, _ := call(t, server, "POST", "/v1/messages", "prompt", nil); status != 200 || body != "answer" || tries.Load() != 2 {
 			t.Errorf("%d %q after %d tries of %s", status, body, tries.Load(), answer)
 		}
 	}
 }
 
-func TestALostNetworkIsNamedAndNotBlamedOnTheProvider(t *testing.T) {
-	server := start(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(500)
-		_, _ = io.WriteString(w, unreachedAnswers[0])
-	}), nil)
-	status, body, headers := call(t, server, "POST", "/v1/messages", "prompt", nil)
-	if status != 503 || headers.Get("Retry-After") == "" || !strings.Contains(body, "cannot look up api.anthropic.com") || !strings.Contains(body, `"type":"error"`) {
-		t.Fatalf("unclear answer: %d %v %s", status, headers, body)
+// The core tries several accounts and names only the last failure, so an earlier try may have arrived.
+func TestSendsAtMostTwiceWhateverTheCoreSays(t *testing.T) {
+	for back, want := range map[bool]int32{false: 1, true: 2} {
+		var tries atomic.Int32
+		online(t, func(string, string) bool { return back })
+		server := start(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			tries.Add(1)
+			w.WriteHeader(500)
+			_, _ = io.WriteString(w, unreachedAnswers[0])
+		}), nil)
+		status, body, headers := call(t, server, "POST", "/v1/messages", "prompt", nil)
+		if tries.Load() != want {
+			t.Errorf("network back %v: sent %d times", back, tries.Load())
+		}
+		if status != 503 || headers.Get("Retry-After") == "" || !strings.Contains(body, "cannot look up api.anthropic.com") || !strings.Contains(body, `"type":"error"`) {
+			t.Errorf("unclear answer: %d %v %s", status, headers, body)
+		}
 	}
 }
 
@@ -324,6 +350,11 @@ func TestAnAttestedCallerReachesOnlyClaudeModels(t *testing.T) {
 			t.Errorf("%s %s = %d, core got %q", test.path, test.body, got, body)
 		}
 	}
+	onlyClaudeAccounts = false
+	if got, _, _ := call(t, server, "POST", "/v1/messages", `{"model":"claude-x"}`, attested); got != 403 {
+		t.Errorf("an attested caller could spend another provider: %d", got)
+	}
+	onlyClaudeAccounts = true
 	if got, _, _ := call(t, start(t, core, fakeAccess{err: kitshn.ErrAccessDenied}), "GET", "/v1/models", "", attested); got != 403 {
 		t.Errorf("a refused caller got %d", got)
 	}

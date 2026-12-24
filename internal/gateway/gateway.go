@@ -28,8 +28,11 @@ type attestedAccess interface {
 
 type Gateway struct {
 	config Config
-	access attestedAccess
-	proxy  *httputil.ReverseProxy
+	// OnlyClaude reports whether every account of the core is a Claude account. Copilot and Antigravity serve models
+	// with the same names, and the core picks an account by the name alone.
+	OnlyClaude func(context.Context) bool
+	access     attestedAccess
+	proxy      *httputil.ReverseProxy
 }
 
 // New builds the gateway. Without access, it refuses every caller that presents a kitshn attestation.
@@ -49,7 +52,7 @@ func New(c Config, access attestedAccess) (*Gateway, error) {
 		Transport: &patient{next: &http.Transport{
 			Proxy: nil, DialContext: (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			MaxIdleConns: 100, MaxIdleConnsPerHost: 100, IdleConnTimeout: 90 * time.Second,
-		}, waits: networkWaits},
+		}, waits: networkWaits, reachable: reachable},
 		FlushInterval: -1,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() != nil {
@@ -173,9 +176,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // authorize checks an attested caller. Its grant names the Claude slot, and the core picks an account by the model,
-// so such a caller may use only Claude models.
+// so such a caller may use only Claude models, and only while no other provider can serve them.
 func (g *Gateway) authorize(r *http.Request) (kitshn.Grant, error) {
-	if g.access == nil {
+	if g.access == nil || g.OnlyClaude == nil {
 		return kitshn.Grant{}, errors.New("no kitshn access")
 	}
 	grant, present, err := g.access.AuthorizeAttested(r.Context(), r.Header)
@@ -196,15 +199,15 @@ func (g *Gateway) authorize(r *http.Request) (kitshn.Grant, error) {
 		return kitshn.Grant{}, kitshn.ErrAccessDenied
 	}
 	r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
-	if !onlyClaude(body) {
+	if !claudeModel(body) || !g.OnlyClaude(r.Context()) {
 		return kitshn.Grant{}, kitshn.ErrAccessDenied
 	}
 	return grant, nil
 }
 
-// onlyClaude reports whether every top-level `model` of body is a Claude model. Two parsers can disagree about a
+// claudeModel reports whether every top-level `model` of body is a Claude model. Two parsers can disagree about a
 // repeated key, so one other model anywhere refuses the call.
-func onlyClaude(body []byte) bool {
+func claudeModel(body []byte) bool {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
 		return false

@@ -52,6 +52,8 @@ const (
 	// Limited: the provider refuses more work until Until.
 	Limited State = "limited"
 	SignIn  State = "sign_in"
+	// Failing: the core does not use the account, for another reason than a limit.
+	Failing State = "failing"
 	Off     State = "off"
 )
 
@@ -62,10 +64,17 @@ type Account struct {
 	State State  `json:"state"`
 	// Until is when a limited account works again, in Unix milliseconds.
 	Until int64 `json:"until,omitempty"`
+	// Models are at their limit while the account still serves others.
+	Models []Model `json:"models,omitempty"`
 	// Limits is the usage that the provider reported with the last answer to this account, at SeenAt. The provider
 	// counts the use of every machine, so two machines with the same account see the same limits.
 	Limits []Usage `json:"limits,omitempty"`
 	SeenAt int64   `json:"seenAt,omitempty"`
+}
+
+type Model struct {
+	Name  string `json:"name"`
+	Until int64  `json:"until"`
 }
 
 type Usage struct {
@@ -114,10 +123,19 @@ func describe(provider recipe.Provider, stored core.Account, now time.Time) Acco
 		account.State = Off
 	case stored.SignInNeeded:
 		account.State = SignIn
-	case stored.QuotaBlocked:
+	case stored.Unavailable && !stored.QuotaBlocked:
+		account.State = Failing
+	case stored.Unavailable:
 		account.State = Limited
 		if stored.RetryAfter.After(now) {
 			account.Until = stored.RetryAfter.UnixMilli()
+		}
+	}
+	if account.State == Ready {
+		for _, cooldown := range stored.Cooldowns {
+			if cooldown.Model != "" && strings.Contains(cooldown.Reason, "quota") && cooldown.Until.After(now) {
+				account.Models = append(account.Models, Model{Name: cooldown.Model, Until: cooldown.Until.UnixMilli()})
+			}
 		}
 	}
 	for _, limit := range provider.Limits {
@@ -149,8 +167,8 @@ func parseTime(text string) (time.Time, bool) {
 	return at, err == nil
 }
 
-// Target names what a sign-in or sign-out acts on. Without AccountID, a sign-in adds an account and a sign-out removes
-// every account of the slot.
+// Target names what a sign-in or sign-out acts on. Without AccountID, a sign-in adds an account, and a sign-out takes the
+// only account of the slot.
 type Target struct {
 	CardID    string `json:"cardId"`
 	SlotID    string `json:"slotId"`
@@ -186,11 +204,14 @@ func ParseTarget(ctx context.Context, c Core, raw json.RawMessage, cardID *strin
 	return target, provider, stored, nil
 }
 
-// Logout removes one account, or every account of a provider.
+// Logout removes one account.
 func Logout(ctx context.Context, c Core, raw json.RawMessage, cardID *string, ownCard string) (map[string]any, error) {
-	target, _, stored, err := ParseTarget(ctx, c, raw, cardID, ownCard)
+	target, provider, stored, err := ParseTarget(ctx, c, raw, cardID, ownCard)
 	if err != nil {
 		return nil, err
+	}
+	if target.AccountID == "" && len(stored) > 1 {
+		return nil, fmt.Errorf("%s has %d accounts here, so name the one to sign out in accountId", provider.Label, len(stored))
 	}
 	for i, account := range stored {
 		if err := c.Remove(ctx, account.ID); err != nil {
@@ -205,12 +226,14 @@ const (
 	IssueLimited    = "claude-proxy.limit_reached"
 	IssueCore       = "claude-proxy.core_unreachable"
 	IssueUpdate     = "claude-proxy.core_outdated"
+	IssueSettings   = "claude-proxy.settings_refused"
 )
 
 var IssueKinds = []kitshn.IssueDecl{
 	{Kind: IssueNoAccounts, Label: "The proxy has no account that works", DefaultSeverity: "critical"},
 	{Kind: IssueLimited, Label: "Every account of a provider is at its limit", DefaultSeverity: "warning"},
 	{Kind: IssueCore, Label: "The proxy cannot read its accounts", DefaultSeverity: "warning"},
+	{Kind: IssueSettings, Label: "The proxy cannot use its settings", DefaultSeverity: "critical"},
 	{Kind: IssueUpdate, Label: "The proxy could not update CLIProxyAPI", DefaultSeverity: "warning"},
 }
 
@@ -241,9 +264,12 @@ func Issues(list []Provider, failure error, now time.Time) []kitshn.CardIssue {
 		case count[SignIn] > 0:
 			issues = append(issues, kitshn.CardIssue{Kind: "accounts.error", Severity: "warning", SlotID: provider.ID,
 				Detail: fmt.Sprintf("%s: %d of %d accounts need a new sign-in", provider.Label, count[SignIn], total)})
+		case count[Failing] > 0:
+			issues = append(issues, kitshn.CardIssue{Kind: "accounts.error", Severity: "warning", SlotID: provider.ID,
+				Detail: fmt.Sprintf("%s: %d of %d accounts do not work now", provider.Label, count[Failing], total)})
 		}
-		if count[Ready] == 0 {
-			detail := fmt.Sprintf("%s: every account is at its limit", provider.Label)
+		if count[Ready] == 0 && count[Limited] > 0 {
+			detail := fmt.Sprintf("%s: every working account is at its limit", provider.Label)
 			if until > 0 {
 				detail += " until " + time.UnixMilli(until).In(now.Location()).Format("Mon 2 Jan 15:04 MST")
 			}

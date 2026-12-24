@@ -39,6 +39,8 @@ func managementKey(dataDir string) (string, error) {
 	return key, errors.Join(writeErr, file.Close())
 }
 
+var errUnknownConfig = errors.New("cannot add a management key to this CLIProxyAPI config; set management.secret-key and put the same key in " + KeyFile)
+
 var (
 	managementBlock = regexp.MustCompile(`(?m)^management:[ \t]*(?:#.*)?\r?\n`)
 	managementAny   = regexp.MustCompile(`(?m)^(?:remote-)?management:`)
@@ -53,6 +55,9 @@ func enableManagement(path, key string) error {
 	if err != nil {
 		return errors.New("cannot read the config of the local CLIProxyAPI")
 	}
+	if strings.HasPrefix(strings.TrimSpace(string(data)), "{") {
+		return errUnknownConfig
+	}
 	text, line := string(data), "  secret-key: \""+key+"\"\n"
 	if block := managementBlock.FindStringIndex(text); block != nil {
 		end := len(text)
@@ -62,7 +67,7 @@ func enableManagement(path, key string) error {
 		body := secretLine.ReplaceAllString(text[block[1]:end], "")
 		text = text[:block[1]] + line + body + text[end:]
 	} else if managementAny.MatchString(text) {
-		return errors.New("cannot add a management key to this CLIProxyAPI config; set management.secret-key and put the same key in " + KeyFile)
+		return errUnknownConfig
 	} else {
 		text = strings.TrimRight(text, "\n") + "\n\nmanagement:\n  allow-remote: false\n" + line
 	}

@@ -62,6 +62,9 @@ func New(dataDir string) (*Updater, error) {
 // Update returns the version that it installed, or "" when the core has it already. After a failure, the old core
 // runs again.
 func (u *Updater) Update(ctx context.Context) (string, error) {
+	if err := u.recover(ctx); err != nil {
+		return "", err
+	}
 	installed, err := version(ctx, u.Path)
 	if err != nil {
 		return "", err
@@ -91,25 +94,55 @@ func (u *Updater) Update(ctx context.Context) (string, error) {
 	if err := os.Remove(previous); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	if err := os.Rename(u.Path, previous); err != nil {
+	// The mark stays until the new core has answered, so the next start can finish what a crash interrupts.
+	if err := os.WriteFile(u.mark(), []byte(u.Version+"\n"), 0o600); err != nil {
 		return "", err
+	}
+	if err := os.Rename(u.Path, previous); err != nil {
+		return "", errors.Join(err, os.Remove(u.mark()))
 	}
 	err = os.Rename(staged, u.Path)
 	if err == nil {
-		if err = u.start(ctx); err == nil {
-			return u.Version, nil
-		}
-		_ = os.Remove(staged)
-		_ = os.Rename(u.Path, staged) // Windows cannot rename over a binary that still runs.
+		err = u.start(ctx)
 	}
-	problem := fmt.Errorf("CLIProxyAPI %s did not work here: %w", u.Version, err)
-	if err := os.Rename(previous, u.Path); err != nil {
-		return "", errors.Join(problem, fmt.Errorf("version %s is at %s", installed, previous))
+	if err == nil {
+		return u.Version, os.Remove(u.mark())
+	}
+	return "", errors.Join(fmt.Errorf("CLIProxyAPI %s did not work here: %w", u.Version, err), u.rollBack(ctx))
+}
+
+func (u *Updater) mark() string { return u.Path + ".unproven" }
+
+// recover finishes an update that ended with the process: it keeps a new core that answers, and otherwise puts the
+// previous one back.
+func (u *Updater) recover(ctx context.Context) error {
+	if _, err := os.Stat(u.mark()); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if _, err := os.Stat(u.Path + ".previous"); errors.Is(err, os.ErrNotExist) {
+		return os.Remove(u.mark()) // Nothing was moved yet, or the previous core is back already.
+	}
+	ctx = context.WithoutCancel(ctx)
+	if _, err := os.Stat(u.Path); err == nil && u.start(ctx) == nil {
+		return os.Remove(u.mark())
+	}
+	return errors.Join(errors.New("an update of CLIProxyAPI broke off; the previous version is back"), u.rollBack(ctx))
+}
+
+func (u *Updater) rollBack(ctx context.Context) error {
+	failed := u.Path + ".failed"
+	_ = os.Remove(failed)
+	_ = os.Rename(u.Path, failed) // Windows cannot rename over a binary that still runs.
+	if err := os.Rename(u.Path+".previous", u.Path); err != nil {
+		return fmt.Errorf("the previous version is at %s.previous: %w", u.Path, err)
 	}
 	if err := u.start(ctx); err != nil {
-		return "", errors.Join(problem, fmt.Errorf("version %s is back but %w", installed, err))
+		return fmt.Errorf("the previous version is back but %w", err)
 	}
-	return "", problem
+	_ = os.Remove(failed)
+	return os.Remove(u.mark())
 }
 
 func (u *Updater) start(ctx context.Context) error {
@@ -118,7 +151,7 @@ func (u *Updater) start(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, u.Patience)
 	defer cancel()
-	for !u.Answers(ctx) {
+	for !u.Answers(ctx) || ctx.Err() != nil {
 		select {
 		case <-ctx.Done():
 			return errors.New("it does not answer")

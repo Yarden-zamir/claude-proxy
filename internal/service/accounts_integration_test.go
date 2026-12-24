@@ -50,6 +50,7 @@ func (m *memoryCore) StartLogin(context.Context, string, string) (core.Login, er
 }
 func (m *memoryCore) LoginDone(context.Context, string) (bool, error)        { return false, nil }
 func (m *memoryCore) Callback(context.Context, string, string, string) error { return nil }
+func (m *memoryCore) Running(context.Context) (int, error)                   { return 0, nil }
 func (m *memoryCore) CancelLogin(context.Context, string) error              { return nil }
 
 func TestManagedAccountsConnection(t *testing.T) {
