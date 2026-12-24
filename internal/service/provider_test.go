@@ -4,14 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -178,13 +173,6 @@ func serveFakePluginConn(conn net.Conn, cfg fakeDaemonConfig, events chan<- plug
 				"ok":   true,
 				"data": data,
 			})
-		case "expose":
-			_ = encoder.Encode(map[string]any{
-				"id":   request.ID,
-				"type": "reply",
-				"ok":   true,
-				"data": nil,
-			})
 			if !sentOp && cfg.op != nil {
 				sentOp = true
 				frame := map[string]any{"type": "op", "id": "d1", "cardId": fakeCardID}
@@ -201,6 +189,13 @@ func serveFakePluginConn(conn net.Conn, cfg fakeDaemonConfig, events chan<- plug
 					"rev":  "2",
 				})
 			}
+		case "expose":
+			_ = encoder.Encode(map[string]any{
+				"id":   request.ID,
+				"type": "reply",
+				"ok":   true,
+				"data": nil,
+			})
 		case "card-issue":
 			_ = encoder.Encode(map[string]any{
 				"id":   request.ID,
@@ -235,7 +230,23 @@ func serveFakePluginConn(conn net.Conn, cfg fakeDaemonConfig, events chan<- plug
 	}
 }
 
-func TestProviderBootstrapsOnceAndUsesTheDaemonForPublishingAccess(t *testing.T) {
+func newTestService(t *testing.T, sockPath string) (*Service, string) {
+	t.Helper()
+	t.Setenv("KITSHN_PLUGINS_SOCKET", sockPath)
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dataDir, "client-key"), []byte("synthetic-key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(dataDir, filepath.Join(dataDir, "kitshn"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.clientPath = filepath.Join(dataDir, "synthetic-claude", "settings.json")
+	s.listen = func(string, string) (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") }
+	return s, dataDir
+}
+
+func TestProviderSeedsItsPlacementOnceAndWithdrawsAnOldAddress(t *testing.T) {
 	for _, test := range []struct {
 		name                        string
 		existing, race, unsupported bool
@@ -246,24 +257,6 @@ func TestProviderBootstrapsOnceAndUsesTheDaemonForPublishingAccess(t *testing.T)
 		{name: "daemon offline", unsupported: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			dataDir := t.TempDir()
-			const key = "synthetic-core-key"
-			if err := os.WriteFile(filepath.Join(dataDir, "client-key"), []byte(key), 0600); err != nil {
-				t.Fatal(err)
-			}
-			core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("X-Api-Key") != key || r.Header.Get("Cf-Access-Jwt-Assertion") != "" {
-					t.Error("publisher lost its local key or forwarded a visitor identity")
-				}
-				_, _ = io.WriteString(w, "synthetic-models")
-			}))
-			defer core.Close()
-			_, portText, _ := net.SplitHostPort(strings.TrimPrefix(core.URL, "http://"))
-			port, _ := strconv.Atoi(portText)
-			seed, _ := json.Marshal(map[string]any{"enabled": true, "role": "publish", "proxyPort": port})
-			if err := os.WriteFile(filepath.Join(dataDir, "initial-placement.json"), seed, 0600); err != nil {
-				t.Fatal(err)
-			}
 			cfg := fakeDaemonConfig{initUnsupported: test.unsupported}
 			if test.existing {
 				cfg.savedState = json.RawMessage(`{"machine":{}}`)
@@ -272,18 +265,11 @@ func TestProviderBootstrapsOnceAndUsesTheDaemonForPublishingAccess(t *testing.T)
 				cfg.initRace = json.RawMessage(`{"machine":{}}`)
 			}
 			sockPath, events := startFakeDaemon(t, cfg)
-			t.Setenv("KITSHN_PLUGINS_SOCKET", sockPath)
-			s, err := New(dataDir, filepath.Join(dataDir, "kitshn"))
-			if err != nil {
+			s, dataDir := newTestService(t, sockPath)
+			seed := filepath.Join(dataDir, "initial-placement.json")
+			if err := os.WriteFile(seed, []byte(`{"enabled":true,"proxyPort":2}`), 0600); err != nil {
 				t.Fatal(err)
 			}
-			s.clientPath = filepath.Join(dataDir, "synthetic-claude", "settings.json")
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer listener.Close()
-			s.listen = func(_, _ string) (net.Listener, error) { return listener, nil }
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			finished := make(chan error, 1)
@@ -294,130 +280,78 @@ func TestProviderBootstrapsOnceAndUsesTheDaemonForPublishingAccess(t *testing.T)
 					t.Error(err)
 				}
 			}()
-			seeded, ready := false, false
-			for !ready {
+			seeded, withdrew := false, false
+			for ready := false; !ready; {
 				select {
 				case event := <-events:
-					if event.Type == "state-set" {
+					switch event.Type {
+					case "state-set":
 						seeded = true
 						var parts placement.Parts
-						if err := json.Unmarshal(event.Blob, &parts); err != nil {
-							t.Fatal(err)
+						state, err := placement.State{}, json.Unmarshal(event.Blob, &parts)
+						if err == nil {
+							state, err = placement.Parse(parts)
 						}
-						state, err := placement.Parse(parts)
-						if err != nil || state.Role != "publish" || state.ProxyPort != port {
+						if err != nil || !state.Enabled || state.ProxyPort != 2 {
 							t.Fatal("initial placement changed before reaching Kitshn")
 						}
-					}
-					if event.Type == "expose" {
-						if !test.existing && !test.race && !test.unsupported && event.Exposures == 1 {
-							if event.CardID != fakeCardID {
-								t.Fatalf("expose named card %q, not the created card", event.CardID)
-							}
-							ready = true
+					case "expose":
+						if event.Exposures != 0 {
+							t.Fatal("the proxy published an address")
 						}
-						if (test.existing || test.race || test.unsupported) && event.Exposures == 0 {
-							ready = true
-						}
+						withdrew = true
+					case "call-op":
+						ready = true
 					}
 				case <-ctx.Done():
-					t.Fatal("fixture daemon never applied its placement")
+					t.Fatal("the card was never created")
 				}
 			}
-			if seeded == test.existing {
-				t.Fatal("installer state overrode Kitshn, or initial state was never sent")
+			if !withdrew || seeded == test.existing {
+				t.Fatalf("withdrew %v, seeded %v", withdrew, seeded)
 			}
-			_, seedErr := os.Stat(filepath.Join(dataDir, "initial-placement.json"))
+			_, seedErr := os.Stat(seed)
 			if test.unsupported && seedErr != nil || !test.unsupported && !errors.Is(seedErr, os.ErrNotExist) {
 				t.Fatal("bootstrap file did not match conditional initialization outcome")
-			}
-			if !test.existing && !test.race && !test.unsupported {
-				if persisted, err := os.ReadFile(filepath.Join(dataDir, cardIDFile)); err != nil || strings.TrimSpace(string(persisted)) != fakeCardID {
-					t.Fatalf("created card ID was not persisted: %q, %v", persisted, err)
-				}
-				for _, identity := range []string{"", "synthetic-identity"} {
-					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+listener.Addr().String()+"/v1/models", nil)
-					if identity != "" {
-						req.Header.Set("Cf-Access-Jwt-Assertion", identity)
-					}
-					res, err := http.DefaultClient.Do(req)
-					if err != nil {
-						t.Fatal(err)
-					}
-					_ = res.Body.Close()
-					want := http.StatusForbidden
-					if identity != "" {
-						want = http.StatusOK
-					}
-					if res.StatusCode != want {
-						t.Fatalf("publisher access returned %d, want %d", res.StatusCode, want)
-					}
-				}
 			}
 		})
 	}
 }
 
-func TestInvalidSharedRegistrationRetainsTheConnectionAndLastGoodPlacement(t *testing.T) {
-	dataDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dataDir, "client-key"), []byte("synthetic-key"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
-	defer core.Close()
-	_, text, _ := net.SplitHostPort(strings.TrimPrefix(core.URL, "http://"))
-	port, _ := strconv.Atoi(text)
-	machine, _ := json.Marshal(map[string]any{"enabled": true, "role": "publish", "proxyPort": port})
-	recovered, _ := json.Marshal(map[string]any{"enabled": true, "role": "local", "proxyPort": port})
-	savedBlob, _ := json.Marshal(placement.Parts{
-		Machine: machine,
-		Shared:  json.RawMessage(`{"probeIntervalSeconds":1}`),
-	})
-	recoveryBlob, _ := json.Marshal(placement.Parts{Machine: recovered})
+func TestAnOldRoleKeepsTheConnectionAndLastGoodPlacement(t *testing.T) {
+	recovered, _ := json.Marshal(placement.Parts{Machine: json.RawMessage(`{"enabled":true,"proxyPort":3}`)})
 	sockPath, events := startFakeDaemon(t, fakeDaemonConfig{
-		savedState:    savedBlob,
-		recoveryState: recoveryBlob,
+		savedState:    json.RawMessage(`{"machine":{"enabled":true,"role":"publish","proxyPort":2}}`),
+		recoveryState: recovered,
 	})
-	t.Setenv("KITSHN_PLUGINS_SOCKET", sockPath)
-	s, err := New(dataDir, filepath.Join(dataDir, "kitshn"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.clientPath = filepath.Join(dataDir, "synthetic-client.json")
-	s.listen = func(string, string) (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") }
+	s, _ := newTestService(t, sockPath)
 	defer s.stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := s.apply(ctx, placement.Parts{Machine: machine}, "test-machine-123", ""); err != nil {
+	if err := s.apply(ctx, placement.Parts{Machine: json.RawMessage(`{"enabled":true,"proxyPort":1}`)}, "test-machine-123"); err != nil {
 		t.Fatal(err)
 	}
 	finished := make(chan error, 1)
 	go func() { finished <- s.connected(ctx) }()
-	defer func() {
-		cancel()
-		if err := <-finished; err != nil {
-			t.Error(err)
-		}
-	}()
-	registers, published := 0, false
-	for {
+	registers := 0
+	for cards := 0; cards < 2; {
 		select {
 		case event := <-events:
 			switch event.Type {
 			case "register":
 				registers++
-			case "expose":
-				if event.Exposures == 1 {
-					published = true
-				} else if event.Exposures == 0 {
-					if !published || registers != 1 {
-						t.Fatal("bad shared state disconnected or lost the previous placement")
-					}
-					return
-				}
+			case "call-op":
+				cards++
 			}
 		case <-ctx.Done():
-			t.Fatal("provider did not recover from invalid shared state on the same connection")
+			t.Fatal("the proxy did not recover from an old role on the same connection")
 		}
+	}
+	cancel()
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+	if registers != 1 || !s.lastState.Enabled || s.lastState.ProxyPort != 3 {
+		t.Fatalf("%d registrations, placement %+v", registers, s.lastState)
 	}
 }

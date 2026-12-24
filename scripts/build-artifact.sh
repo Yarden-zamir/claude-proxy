@@ -6,8 +6,6 @@ if [ "$#" -ne 2 ]; then
   exit 2
 fi
 
-# Update the checksum file in third_party/cliproxyapi together with this version.
-cliproxy_version=8.1.35
 target=$1
 output=$2
 case "$target" in
@@ -19,8 +17,9 @@ case "$target" in
 esac
 
 repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cliproxy_version=$(sed -n '/"core"/,/}/s/.*"version": *"\([^"]*\)".*/\1/p' "$repo_dir/recipe.json")
 archive="CLIProxyAPI_${cliproxy_version}_${upstream_os}_${upstream_arch}.${ext}"
-checksums="$repo_dir/third_party/cliproxyapi/checksums-v${cliproxy_version}.txt"
+checksums="$repo_dir/third_party/cliproxyapi/checksums.txt"
 expected=$(awk -v file="$archive" '$2 == file { print $1 }' "$checksums")
 if [ "${#expected}" -ne 64 ]; then
   echo "the pinned checksum is missing or duplicated for $archive" >&2

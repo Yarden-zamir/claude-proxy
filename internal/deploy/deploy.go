@@ -106,8 +106,6 @@ type Deployer struct {
 	Executable string
 	// BinDir is `<data dir>/bin`, where the gateway service runs its binary.
 	BinDir string
-	// MachineID is this machine's kitshn ID; a placement for it must not route to itself.
-	MachineID string
 	// GOOS and GOARCH select the release asset.
 	GOOS, GOARCH string
 	// Transport carries the HTTP requests; nil means http.DefaultTransport.
@@ -220,11 +218,7 @@ func (d *Deployer) Install(ctx context.Context, input Input, config Config) (Res
 		if d.SetPlacement == nil {
 			return Result{}, errors.New("this gateway cannot write its kitshn placement")
 		}
-		state, err := placement.Parse(placement.Parts{Machine: config.Placement})
-		if err == nil {
-			err = state.ValidateFor(d.MachineID)
-		}
-		if err != nil {
+		if _, err := placement.Parse(placement.Parts{Machine: config.Placement}); err != nil {
 			return Result{}, fmt.Errorf("plugin.config.placement: %w", err)
 		}
 	}

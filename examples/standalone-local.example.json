@@ -1,6 +1,0 @@
-{
-  "mode": "router",
-  "listen": "127.0.0.1:8317",
-  "local_url": "http://127.0.0.1:8318",
-  "key_file": "/absolute/path/to/private-proxy-data/client-key"
-}

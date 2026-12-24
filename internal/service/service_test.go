@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Yarden-zamir/claude-proxy/internal/kitshn"
 	"github.com/Yarden-zamir/claude-proxy/internal/placement"
 )
 
@@ -34,7 +33,7 @@ func TestPlacementSurvivesReconnectAndInvalidStateCannotReplaceIt(t *testing.T) 
 	defer core.Close()
 	_, portText, _ := net.SplitHostPort(strings.TrimPrefix(core.URL, "http://"))
 	port, _ := strconv.Atoi(portText)
-	seed, _ := json.Marshal(map[string]any{"enabled": true, "role": "client", "preferredMachine": "publisher-123", "proxyPort": port})
+	seed, _ := json.Marshal(map[string]any{"enabled": true, "proxyPort": port})
 	parts := placement.Parts{Machine: seed}
 	makeService := func() *Service {
 		t.Helper()
@@ -49,7 +48,7 @@ func TestPlacementSurvivesReconnectAndInvalidStateCannotReplaceIt(t *testing.T) 
 		return s
 	}
 	s := makeService()
-	if err := s.apply(context.Background(), parts, "client-456", ""); err != nil {
+	if err := s.apply(context.Background(), parts, "client-456"); err != nil {
 		t.Fatal(err)
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
@@ -68,8 +67,8 @@ func TestPlacementSurvivesReconnectAndInvalidStateCannotReplaceIt(t *testing.T) 
 		}
 	}
 	check(s)
-	if err := s.apply(context.Background(), placement.Parts{Shared: json.RawMessage(`{"role":"publish"}`)}, "client-456", ""); err == nil {
-		t.Fatal("shared placement replaced a working machine assignment")
+	if err := s.apply(context.Background(), placement.Parts{Machine: json.RawMessage(`{"role":"publish"}`)}, "client-456"); err == nil {
+		t.Fatal("an old role replaced a working placement")
 	}
 	check(s)
 	data, err := os.ReadFile(filepath.Join(dataDir, "placement-cache.json"))
@@ -85,7 +84,7 @@ func TestPlacementSurvivesReconnectAndInvalidStateCannotReplaceIt(t *testing.T) 
 	if restarted.instance != s.instance {
 		t.Fatal("a restart changed the provider instance")
 	}
-	if err := restarted.apply(context.Background(), cache.Parts, cache.MachineID, ""); err != nil {
+	if err := restarted.apply(context.Background(), cache.Parts, cache.MachineID); err != nil {
 		t.Fatal(err)
 	}
 	check(restarted)
@@ -98,7 +97,7 @@ func TestPlacementSurvivesReconnectAndInvalidStateCannotReplaceIt(t *testing.T) 
 	if err := os.Mkdir(cachePath, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := restarted.apply(context.Background(), placement.Parts{}, "client-456", ""); err != nil {
+	if err := restarted.apply(context.Background(), placement.Parts{}, "client-456"); err != nil {
 		t.Fatal(err)
 	}
 	settingsData, err := os.ReadFile(restarted.clientPath)
@@ -109,23 +108,6 @@ func TestPlacementSurvivesReconnectAndInvalidStateCannotReplaceIt(t *testing.T) 
 	if res, err := client.Get("http://" + address + "/"); err == nil {
 		_ = res.Body.Close()
 		t.Fatal("disabled assignment left a listener running")
-	}
-}
-
-func TestPeerCardIDFindsAV3PeerByCapability(t *testing.T) {
-	s := &Service{peers: []kitshn.Peer{
-		{CardID: "11111111-0000-4000-8000-000000000000", MachineID: "vps", Capabilities: []string{"external:t3"}},
-		{CardID: "8be8e13b-0000-4000-8000-000000000000", MachineID: "vps", Capabilities: []string{"actions", kitshn.Capability}},
-		{CardID: "claude-proxy-mac", MachineID: "mac"},
-	}}
-	for machine, want := range map[string]string{
-		"vps":   "8be8e13b-0000-4000-8000-000000000000",
-		"mac":   "",
-		"other": "",
-	} {
-		if got := s.peerCardID(machine); got != want {
-			t.Errorf("peerCardID(%q) = %q, want %q", machine, got, want)
-		}
 	}
 }
 

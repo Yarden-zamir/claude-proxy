@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 )
@@ -44,13 +43,11 @@ func ValidAccountSlotID(slotID string) bool {
 	return true
 }
 
-// Access delegates visitor verification to daemon v3 `check`. An identity header
-// authorizes the publishing endpoint only after a fresh check grants access on cardID.
+// Access asks the daemon whether an attested local caller may use the accounts of cardID.
 type Access struct {
 	mu      sync.Mutex
 	client  *Client
 	cardID  string
-	headers []string
 	version uint64
 	epoch   uint64
 	changed chan struct{}
@@ -60,23 +57,13 @@ type Grant struct {
 	Until   time.Time
 	version uint64
 	epoch   uint64
-	headers map[string]string
 	attest  string
 	slotID  string
-}
-
-func (g Grant) StripIdentity(headers http.Header) {
-	for name := range g.headers {
-		headers.Del(name)
-	}
-	headers.Del(AttestHeader)
-	headers.Del(AccountSlotHeader)
 }
 
 type accessSnapshot struct {
 	client  *Client
 	cardID  string
-	headers []string
 	version uint64
 	epoch   uint64
 	changed <-chan struct{}
@@ -84,22 +71,14 @@ type accessSnapshot struct {
 
 func NewAccess() *Access { return &Access{changed: make(chan struct{})} }
 
-func (a *Access) Connect(client *Client, cardID string, headers []string) error {
-	if client == nil || cardID == "" || len(headers) == 0 || len(headers) > 16 {
-		return errors.New("Kitshn did not advertise card or identity headers")
-	}
-	for _, name := range headers {
-		if len(name) == 0 || len(name) > 128 || strings.IndexFunc(name, func(c rune) bool {
-			return c > 127 || !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~", c)
-		}) >= 0 {
-			return errors.New("Kitshn advertised invalid identity headers")
-		}
+func (a *Access) Connect(client *Client, cardID string) error {
+	if client == nil || cardID == "" {
+		return errors.New("access checks need a kitshn connection and a card")
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.client = client
 	a.cardID = cardID
-	a.headers = append([]string(nil), headers...)
 	a.epoch++
 	a.signal()
 	return nil
@@ -135,28 +114,7 @@ func (a *Access) signal() {
 func (a *Access) snapshot() accessSnapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return accessSnapshot{a.client, a.cardID, a.headers, a.version, a.epoch, a.changed}
-}
-
-func (a *Access) Authorize(ctx context.Context, raw http.Header) (Grant, error) {
-	snapshot := a.snapshot()
-	if snapshot.client == nil {
-		return Grant{}, ErrDisconnected
-	}
-	headers := make(map[string]string)
-	for _, name := range snapshot.headers {
-		values := raw.Values(name)
-		if len(values) > 1 || (len(values) == 1 && len(values[0]) > 8192) {
-			return Grant{}, ErrAccessDenied
-		}
-		if len(values) == 1 && values[0] != "" {
-			headers[strings.ToLower(name)] = values[0]
-		}
-	}
-	if len(headers) == 0 {
-		return Grant{}, ErrAccessDenied
-	}
-	return a.checkCurrent(ctx, snapshot, Grant{headers: headers})
+	return accessSnapshot{a.client, a.cardID, a.version, a.epoch, a.changed}
 }
 
 func (a *Access) checkCurrent(ctx context.Context, snapshot accessSnapshot, request Grant) (Grant, error) {
@@ -190,11 +148,7 @@ func (a *Access) check(ctx context.Context, snapshot accessSnapshot, request Gra
 	defer cancel()
 	var result CheckResult
 	var err error
-	if request.attest != "" {
-		result, err = snapshot.client.CheckAccountUse(checkContext, snapshot.cardID, request.slotID, request.attest)
-	} else {
-		result, err = snapshot.client.Check(checkContext, snapshot.cardID, request.headers)
-	}
+	result, err = snapshot.client.CheckAccountUse(checkContext, snapshot.cardID, request.slotID, request.attest)
 	if err != nil {
 		return Grant{}, err
 	}
@@ -205,8 +159,7 @@ func (a *Access) check(ctx context.Context, snapshot accessSnapshot, request Gra
 	if current.version != snapshot.version {
 		return Grant{}, errStaleCheck
 	}
-	if !result.Allowed || result.Visitor == nil || (request.attest != "" && result.Visitor.Verifier != "place") ||
-		(result.Visitor.Verifier != "place" && result.Visitor.Verifier != "person" && result.Visitor.Verifier != "token") {
+	if !result.Allowed || result.Visitor == nil || result.Visitor.Verifier != "place" {
 		return Grant{}, ErrAccessDenied
 	}
 	request.Until = time.Now().Add(grantTTL)

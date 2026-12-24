@@ -13,6 +13,7 @@ type checkedIdentity struct {
 	CardID  string
 	Level   string
 	Headers map[string]string
+	Attest  string
 	Answer  chan map[string]any
 }
 
@@ -29,13 +30,14 @@ func accessDaemon(t *testing.T) (*Access, *Client, <-chan checkedIdentity) {
 				CardID  string            `json:"cardId"`
 				Level   string            `json:"level"`
 				Headers map[string]string `json:"headers"`
+				Attest  string            `json:"attest"`
 			}
 			if decoder.Decode(&request) != nil || request.Type != "check" {
 				return
 			}
 			answer := make(chan map[string]any, 1)
 			select {
-			case checks <- checkedIdentity{request.CardID, request.Level, request.Headers, answer}:
+			case checks <- checkedIdentity{request.CardID, request.Level, request.Headers, request.Attest, answer}:
 			case <-c.Done():
 				return
 			}
@@ -51,7 +53,7 @@ func accessDaemon(t *testing.T) (*Access, *Client, <-chan checkedIdentity) {
 		}
 	}()
 	a := NewAccess()
-	if err := a.Connect(c, "claude-proxy-test", []string{"cf-access-jwt-assertion", "cf-connecting-ip"}); err != nil {
+	if err := a.Connect(c, "claude-proxy-test"); err != nil {
 		t.Fatal(err)
 	}
 	return a, c, checks
@@ -86,15 +88,15 @@ func authorize(t *testing.T, a *Access, checks <-chan checkedIdentity, result ma
 	}
 	finished := make(chan answer, 1)
 	go func() {
-		grant, err := a.Authorize(context.Background(), http.Header{"Cf-Access-Jwt-Assertion": {"synthetic-token"}, "X-Api-Key": {"must-stay-local"}})
+		grant, _, err := a.AuthorizeAttested(context.Background(), http.Header{AttestHeader: {"synthetic-token"}, "X-Api-Key": {"must-stay-local"}})
 		finished <- answer{grant, err}
 	}()
 	check := <-checks
-	if check.CardID != "claude-proxy-test" || check.Level != "view" {
+	if check.CardID != "claude-proxy-test" || check.Level != "use" {
 		t.Fatalf("unexpected check target: card=%q level=%q", check.CardID, check.Level)
 	}
-	if check.Headers["cf-access-jwt-assertion"] != "synthetic-token" || len(check.Headers) != 1 {
-		t.Fatal("sent application credentials or missed advertised identity headers")
+	if check.Attest != "synthetic-token" || len(check.Headers) != 0 {
+		t.Fatal("sent application credentials or lost the attestation")
 	}
 	check.Answer <- result
 	got := <-finished
@@ -135,7 +137,7 @@ func TestRevocationBeforeWatchCannotBeMissedAndReconnectDoesNotResume(t *testing
 		t.Fatal(err)
 	}
 	a.Disconnect(client)
-	if err := a.Connect(client, "claude-proxy-test", []string{"cf-access-jwt-assertion"}); err != nil {
+	if err := a.Connect(client, "claude-proxy-test"); err != nil {
 		t.Fatal(err)
 	}
 	lost = make(chan struct{})
@@ -160,7 +162,7 @@ func TestAuthorizationRetriesVersionChangesButKeepsRefusalsAndEpochsClosed(t *te
 			a, client, checks := accessDaemon(t)
 			finished := make(chan error, 1)
 			go func() {
-				_, err := a.Authorize(context.Background(), http.Header{"Cf-Access-Jwt-Assertion": {"synthetic-token"}})
+				_, _, err := a.AuthorizeAttested(context.Background(), http.Header{AttestHeader: {"synthetic-token"}})
 				finished <- err
 			}()
 			first := nextIdentityCheck(t, checks)
@@ -173,7 +175,7 @@ func TestAuthorizationRetriesVersionChangesButKeepsRefusalsAndEpochsClosed(t *te
 			}
 			if scenario == "reconnected" {
 				a.Disconnect(client)
-				if err := a.Connect(client, "claude-proxy-test", []string{"cf-access-jwt-assertion"}); err != nil {
+				if err := a.Connect(client, "claude-proxy-test"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -194,7 +196,7 @@ func TestAuthorizationRetriesAreBoundedDuringGrantChurn(t *testing.T) {
 	a, client, checks := accessDaemon(t)
 	finished := make(chan error, 1)
 	go func() {
-		_, err := a.Authorize(context.Background(), http.Header{"Cf-Access-Jwt-Assertion": {"synthetic-token"}})
+		_, _, err := a.AuthorizeAttested(context.Background(), http.Header{AttestHeader: {"synthetic-token"}})
 		finished <- err
 	}()
 	for attempt := 0; attempt < 3; attempt++ {

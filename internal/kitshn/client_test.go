@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
@@ -148,7 +147,7 @@ func TestRegisterAndProtocolMatching(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Register failed: %v", err)
 		}
-		if reg.MachineID != "mac-1" || reg.LinkSocket != "/tmp/link.sock" || len(reg.Peers) != 1 || reg.Peers[0].CardID != "claude-proxy-vps" {
+		if reg.MachineID != "mac-1" {
 			t.Fatalf("unexpected registration: %+v", reg)
 		}
 	})
@@ -171,42 +170,6 @@ func TestRegisterAndProtocolMatching(t *testing.T) {
 			t.Fatalf("expected major mismatch RefusedError, got %v", err)
 		}
 	})
-}
-
-func TestAccessAuthorizeAndRevocation(t *testing.T) {
-	c, daemon := pipeClient(t)
-	decoder, encoder := json.NewDecoder(daemon), json.NewEncoder(daemon)
-	access := NewAccess()
-	if err := access.Connect(c, "claude-proxy-mac-1", IdentityHeaders); err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		var req struct {
-			ID     string `json:"id"`
-			Type   string `json:"type"`
-			CardID string `json:"cardId"`
-		}
-		for decoder.Decode(&req) == nil {
-			if req.Type == "check" && req.CardID == "claude-proxy-mac-1" {
-				_ = encoder.Encode(map[string]any{
-					"type": "reply", "id": req.ID, "ok": true,
-					"data": map[string]any{
-						"allowed": true,
-						"visitor": map[string]any{"leafId": "place-vps", "verifier": "place", "externalId": "vps", "passkey": false},
-						"reason":  nil,
-					},
-				})
-			}
-		}
-	}()
-	headers := http.Header{"Cf-Access-Client-Id": []string{"vps.access"}}
-	grant, err := access.Authorize(context.Background(), headers)
-	if err != nil {
-		t.Fatalf("Authorize failed: %v", err)
-	}
-	if !grant.Until.After(time.Now()) {
-		t.Fatalf("grant expired immediately: %+v", grant)
-	}
 }
 
 type opRequest struct {
@@ -247,69 +210,38 @@ func fakeCards(t *testing.T, daemon net.Conn, cards map[string]bool) <-chan opRe
 	return requests
 }
 
-// publish runs the publish steps of the service: EnsureCard, then Expose with the returned card ID.
-func publish(c *Client, cardID string) (string, error) {
-	body := EndpointConfig("online", EndpointHostname("https://kit.example.com", "mac-1"))
-	cardID, err := c.EnsureCard(context.Background(), cardID, "mac-1", body)
-	if err != nil {
-		return cardID, err
-	}
-	return cardID, c.Expose(context.Background(), cardID, "mac-1", "https://kit.example.com", 8318)
-}
-
-func TestPublishCreatesOneCardAndExposesItsGeneratedID(t *testing.T) {
+func TestEnsureCardKeepsOneCardAndReplacesADeletedOne(t *testing.T) {
 	c, daemon := pipeClient(t)
-	cards := map[string]bool{}
-	requests := fakeCards(t, daemon, cards)
+	requests := fakeCards(t, daemon, map[string]bool{})
 	const created = "8be8e13b-0000-4000-8000-000000000001"
+	config := map[string]any{"status": "running"}
+	ctx := context.Background()
 
-	cardID, err := publish(c, "")
-	if err != nil || cardID != created {
-		t.Fatalf("first publish: card %q, error %v", cardID, err)
+	if id, err := c.EnsureCard(ctx, "", "mac-1", config); err != nil || id != created {
+		t.Fatalf("first card %q, %v", id, err)
 	}
 	create := <-requests
-	expectedConfig := map[string]any{"address": "claude-proxy-mac-1.example.com", "status": "online"}
-	if create.Op != "card.create" || create.Input["name"] != "Claude proxy" || !reflect.DeepEqual(create.Input["capabilities"], map[string]any{Capability: expectedConfig}) || create.Input["roomId"] != "private" || create.Input["placeId"] != "mac-1" {
+	want := map[string]any{"name": "Claude proxy", "roomId": "private", "placeId": "mac-1", "capabilities": map[string]any{Capability: config}}
+	if create.Op != "card.create" || !reflect.DeepEqual(create.Input, want) {
 		t.Fatalf("card.create input does not match the v3 schema: %+v", create.Input)
 	}
-	for _, field := range []string{"id", "public", "kind", "body"} {
-		if _, ok := create.Input[field]; ok {
-			t.Fatalf("card.create sent %q, which v3 does not take", field)
-		}
+	if id, err := c.EnsureCard(ctx, created, "mac-1", config); err != nil || id != created {
+		t.Fatalf("second time %q, %v", id, err)
 	}
-	if expose := <-requests; expose.Type != "expose" || len(expose.Exposures) != 1 || expose.Exposures[0].CardID != created {
-		t.Fatalf("expose did not name the created card: %+v", expose)
+	if set := <-requests; set.Op != "card.set_capability" || set.Input["cardId"] != created || !reflect.DeepEqual(set.Input["config"], config) || len(set.Input) != 3 {
+		t.Fatalf("the card was not updated: %+v", set)
 	}
-
-	cardID, err = publish(c, created)
-	if err != nil || cardID != created {
-		t.Fatalf("second publish: card %q, error %v", cardID, err)
+	if id, err := c.EnsureCard(ctx, "deleted-card", "mac-1", config); err != nil || id != created {
+		t.Fatalf("replacement %q, %v", id, err)
 	}
-	set := <-requests
-	if set.Op != "card.set_capability" || set.Input["cardId"] != created || set.Input["capability"] != Capability || !reflect.DeepEqual(set.Input["config"], expectedConfig) || len(set.Input) != 3 {
-		t.Fatalf("second publish did not update the card with data: %+v", set)
+	if first, second := <-requests, <-requests; first.Op != "card.set_capability" || second.Op != "card.create" {
+		t.Fatalf("got %s then %s", first.Op, second.Op)
 	}
-	if expose := <-requests; expose.Type != "expose" || expose.Exposures[0].CardID != created {
-		t.Fatalf("second publish created another card or exposed another ID: %+v", expose)
-	}
-
-	if err := c.Withdraw(context.Background()); err != nil {
+	if err := c.Withdraw(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if expose := <-requests; expose.Type != "expose" || len(expose.Exposures) != 0 {
 		t.Fatalf("withdraw kept an exposure: %+v", expose)
-	}
-}
-
-func TestPublishCreatesANewCardWhenTheOwnerDeletedTheOldOne(t *testing.T) {
-	c, daemon := pipeClient(t)
-	requests := fakeCards(t, daemon, map[string]bool{})
-	cardID, err := c.EnsureCard(context.Background(), "deleted-card", "mac-1", EndpointConfig("client", ""))
-	if err != nil || cardID != "8be8e13b-0000-4000-8000-000000000001" {
-		t.Fatalf("publish: card %q, error %v", cardID, err)
-	}
-	if first, second := <-requests, <-requests; first.Op != "card.set_capability" || second.Op != "card.create" {
-		t.Fatalf("expected set_capability then create, got %s then %s", first.Op, second.Op)
 	}
 }
 
