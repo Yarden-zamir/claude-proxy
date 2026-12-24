@@ -20,11 +20,12 @@ import (
 const apiPath = "/v8/management"
 
 // ErrUnreachable means that the core did not answer. ErrKey means that it answered and refused the management key.
+// ErrOff means that it answers without its management API although the key is in its config, so it needs a restart.
 var (
 	ErrUnreachable = errors.New("the local CLIProxyAPI does not answer")
 	ErrKey         = errors.New("the local CLIProxyAPI has a management key that this gateway does not know")
 	errWrongKey    = fmt.Errorf("%w", ErrKey)
-	errDisabled    = errors.New("the management API of the local CLIProxyAPI is off")
+	ErrOff         = errors.New("the local CLIProxyAPI did not take its management key from its config")
 )
 
 type Client struct {
@@ -178,20 +179,21 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 		c.refused = key
 		c.mu.Unlock()
 	}
-	if !errors.Is(err, errDisabled) {
+	if !errors.Is(err, ErrOff) {
 		return err
 	}
 	if err := enableManagement(filepath.Join(c.DataDir, "config.yaml"), key); err != nil {
 		return err
 	}
-	// The core watches its config file, so it takes the key within moments and keeps its streams.
+	// The core watches its config file, so it takes the key within moments and keeps its streams. On Linux, a core
+	// before 8.1.35 loses sight of a file that somebody replaced, and takes the key only at its next start.
 	for range 20 {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(500 * time.Millisecond):
 		}
-		if err = c.send(ctx, key, method, path, query, body, into); !errors.Is(err, errDisabled) {
+		if err = c.send(ctx, key, method, path, query, body, into); !errors.Is(err, ErrOff) {
 			return err
 		}
 	}
@@ -242,7 +244,7 @@ func (c *Client) send(ctx context.Context, key, method, path string, query url.V
 	case response.StatusCode == http.StatusForbidden: // Also the answer during a lockout, which says nothing about this key.
 		return ErrKey
 	case response.StatusCode == http.StatusNotFound && !json.Valid(raw):
-		return errDisabled
+		return ErrOff
 	}
 	var answer struct{ Error string }
 	_ = json.Unmarshal(raw, &answer)

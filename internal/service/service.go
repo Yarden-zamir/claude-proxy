@@ -192,9 +192,16 @@ func (s *Service) updateCore(ctx context.Context) {
 		return err == nil || errors.Is(err, core.ErrKey) // An unknown key is no fault of the new core.
 	}
 	updater.Idle = func(ctx context.Context) (func(), error) {
+		// A core without its management API cannot count its calls, and only the restart that waits here brings that
+		// API back. So the calls of this gateway decide alone, and one that an app sends straight to the core can break.
+		_, err := s.core.Running(ctx)
+		off := errors.Is(err, core.ErrOff)
 		// Apps that call the core directly do not hold the lock, so the core counts too. A core that is not there
 		// has no calls to lose, and the update may repair it.
 		quiet := func() bool {
+			if off {
+				return true
+			}
 			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
 			running, err := s.core.Running(ctx)
@@ -215,8 +222,18 @@ func (s *Service) updateCore(ctx context.Context) {
 		}
 		return nil, errors.New("no moment without calls in 24 hours")
 	}
+	reloaded := false
 	for wait := time.Minute; ; wait = min(2*wait, time.Hour) {
 		version, err := updater.Update(ctx)
+		if err == nil && !reloaded {
+			if _, off := s.core.Accounts(ctx); errors.Is(off, core.ErrOff) {
+				reloaded = true // Once: a core that still does not take the key would end its calls again and again.
+				log.Print("CLIProxyAPI did not take its management key; restarting it")
+				if err = updater.Reload(ctx); err != nil {
+					err = fmt.Errorf("%w, also after a restart: %w", off, err)
+				}
+			}
+		}
 		if err == nil {
 			if version != "" {
 				log.Printf("updated CLIProxyAPI to %s", version)

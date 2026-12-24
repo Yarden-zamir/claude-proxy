@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // watchedCore serves the management API with the key that its config file holds, as CLIProxyAPI does.
@@ -138,6 +139,29 @@ func TestEnableManagementEditsOnlyItsOwnLine(t *testing.T) {
 		if enableManagement(path, "K") == nil {
 			t.Errorf("edited a config it does not understand: %s", refused)
 		}
+	}
+}
+
+// A core before 8.1.35 loses sight of a replaced config on Linux. Each more replacement would only hide it longer.
+func TestACoreThatMissesItsKeyIsNamedAndItsConfigIsWrittenOnce(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	address, _ := url.Parse(server.URL)
+	port, _ := strconv.Atoi(address.Port())
+	client := New(t.TempDir(), func() int { return port })
+	path := filepath.Join(client.DataDir, "config.yaml")
+	if err := os.WriteFile(path, []byte("management:\n  allow-remote: false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Accounts(context.Background()); !errors.Is(err, ErrOff) {
+		t.Fatal(err)
+	}
+	first, _ := os.Stat(path)
+	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, _ = client.Accounts(short)
+	if second, err := os.Stat(path); err != nil || !os.SameFile(first, second) {
+		t.Fatalf("the config was replaced again: %v", err)
 	}
 }
 

@@ -92,6 +92,9 @@ func files(t *testing.T, u *Updater) string {
 
 func TestUpdatesOnceAndKeepsThePreviousCore(t *testing.T) {
 	u, started := fixture(t, script("2.0.0", "0"))
+	if err := os.WriteFile(filepath.Join(filepath.Dir(u.Path), ".update-1"), nil, 0755); err != nil { // A broken download.
+		t.Fatal(err)
+	}
 	if got, err := u.Update(context.Background()); err != nil || got != "2.0.0" {
 		t.Fatalf("%q %v", got, err)
 	}

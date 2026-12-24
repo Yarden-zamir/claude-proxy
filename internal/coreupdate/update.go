@@ -111,6 +111,16 @@ func (u *Updater) Update(ctx context.Context) (string, error) {
 	return "", errors.Join(fmt.Errorf("CLIProxyAPI %s did not work here: %w", u.Version, err), u.rollBack(ctx))
 }
 
+// Reload restarts the installed core, so that it reads its config again.
+func (u *Updater) Reload(ctx context.Context) error {
+	release, err := u.Idle(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return u.start(context.WithoutCancel(ctx))
+}
+
 func (u *Updater) mark() string { return u.Path + ".unproven" }
 
 // recover finishes an update that ended with the process: it keeps a new core that answers, and otherwise puts the
@@ -216,6 +226,12 @@ func (u *Updater) stage(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer binary.Close()
+	// A gateway that ended during an update leaves its download behind.
+	if old, err := filepath.Glob(filepath.Join(filepath.Dir(u.Path), ".update-*")); err == nil {
+		for _, path := range old {
+			_ = os.Remove(path)
+		}
+	}
 	// The name keeps .exe on Windows, which starts no other file.
 	file, err := os.CreateTemp(filepath.Dir(u.Path), ".update-*"+filepath.Ext(u.Path))
 	if err != nil {

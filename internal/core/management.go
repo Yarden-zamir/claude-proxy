@@ -71,6 +71,9 @@ func enableManagement(path, key string) error {
 	} else {
 		text = strings.TrimRight(text, "\n") + "\n\nmanagement:\n  allow-remote: false\n" + line
 	}
+	if text == string(data) {
+		return nil // The key is there already, and the core has yet to read it.
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
