@@ -23,6 +23,7 @@ const apiPath = "/v8/management"
 var (
 	ErrUnreachable = errors.New("the local CLIProxyAPI does not answer")
 	ErrKey         = errors.New("the local CLIProxyAPI has a management key that this gateway does not know")
+	errWrongKey    = fmt.Errorf("%w", ErrKey)
 	errDisabled    = errors.New("the management API of the local CLIProxyAPI is off")
 )
 
@@ -33,10 +34,9 @@ type Client struct {
 	HTTP *http.Client
 
 	// refused is a key that the core did not take. The core locks this machine out after a few wrong keys, for every
-	// caller, so a refused key is not sent again until the file changes or an hour passes.
-	mu        sync.Mutex
-	refused   string
-	refusedAt time.Time
+	// caller, so a wrong key is not sent again until the file changes.
+	mu      sync.Mutex
+	refused string
 }
 
 func New(dataDir string, port func() int) *Client {
@@ -167,15 +167,15 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 		return err
 	}
 	c.mu.Lock()
-	blocked := c.refused == key && time.Since(c.refusedAt) < time.Hour
+	blocked := c.refused == key
 	c.mu.Unlock()
 	if blocked {
 		return ErrKey
 	}
 	err = c.send(ctx, key, method, path, query, body, into)
-	if errors.Is(err, ErrKey) {
+	if errors.Is(err, errWrongKey) {
 		c.mu.Lock()
-		c.refused, c.refusedAt = key, time.Now()
+		c.refused = key
 		c.mu.Unlock()
 	}
 	if !errors.Is(err, errDisabled) {
@@ -237,7 +237,9 @@ func (c *Client) send(ctx context.Context, key, method, path string, query url.V
 			return errors.New("the local CLIProxyAPI returned an unreadable answer")
 		}
 		return nil
-	case response.StatusCode == http.StatusUnauthorized, response.StatusCode == http.StatusForbidden:
+	case response.StatusCode == http.StatusUnauthorized:
+		return errWrongKey
+	case response.StatusCode == http.StatusForbidden: // Also the answer during a lockout, which says nothing about this key.
 		return ErrKey
 	case response.StatusCode == http.StatusNotFound && !json.Valid(raw):
 		return errDisabled

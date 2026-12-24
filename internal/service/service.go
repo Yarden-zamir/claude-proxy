@@ -192,10 +192,17 @@ func (s *Service) updateCore(ctx context.Context) {
 		return err == nil || errors.Is(err, core.ErrKey) // An unknown key is no fault of the new core.
 	}
 	updater.Idle = func(ctx context.Context) (func(), error) {
+		// Apps that call the core directly do not hold the lock, so the core counts too. A core that is not there
+		// has no calls to lose, and the update may repair it.
+		quiet := func() bool {
+			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			running, err := s.core.Running(ctx)
+			return err == nil && running == 0 || errors.Is(err, core.ErrUnreachable)
+		}
 		for deadline := time.Now().Add(24 * time.Hour); time.Now().Before(deadline); {
-			if s.calls.TryLock() {
-				// Apps that call the core directly do not hold the lock, so the core counts too.
-				if running, err := s.core.Running(ctx); err == nil && running == 0 {
+			if quiet() && s.calls.TryLock() {
+				if quiet() {
 					return s.calls.Unlock, nil
 				}
 				s.calls.Unlock()

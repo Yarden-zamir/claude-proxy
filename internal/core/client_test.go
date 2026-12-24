@@ -97,6 +97,26 @@ func TestNeverReplacesAManagementKeyOfSomebodyElse(t *testing.T) {
 	}
 }
 
+func TestALockoutDoesNotCondemnTheRightKey(t *testing.T) {
+	locked := true
+	client := watchedCore(t, "management:\n  secret-key: \"x\"\n", func(w http.ResponseWriter, _ *http.Request) {
+		if locked {
+			w.WriteHeader(403)
+		}
+		_, _ = w.Write([]byte(`{"files":[]}`))
+	})
+	if err := os.WriteFile(filepath.Join(client.DataDir, KeyFile), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Accounts(context.Background()); !errors.Is(err, ErrKey) {
+		t.Fatalf("got %v", err)
+	}
+	locked = false
+	if _, err := client.Accounts(context.Background()); err != nil {
+		t.Fatalf("the right key stays refused after the lockout: %v", err)
+	}
+}
+
 func TestEnableManagementEditsOnlyItsOwnLine(t *testing.T) {
 	for before, after := range map[string]string{
 		"server:\n  port: 1\n": "server:\n  port: 1\n\nmanagement:\n  allow-remote: false\n  secret-key: \"K\"\n",

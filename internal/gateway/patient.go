@@ -31,7 +31,7 @@ var networkWaits = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second
 type patient struct {
 	next  http.RoundTripper
 	waits []time.Duration
-	// reachable reports whether a lookup of host, or a connection to address when host is empty, works again.
+	// reachable reports whether a connection to host, or to address when host is empty, works again.
 	reachable func(ctx context.Context, host, address string) bool
 }
 
@@ -44,8 +44,7 @@ var reachable = func(ctx context.Context, host, address string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if host != "" {
-		_, err := net.DefaultResolver.LookupHost(ctx, host)
-		return err == nil
+		address = net.JoinHostPort(host, "443") // A lookup can work before the route does.
 	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
 	if err != nil {

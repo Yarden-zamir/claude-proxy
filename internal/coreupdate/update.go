@@ -124,6 +124,11 @@ func (u *Updater) recover(ctx context.Context) error {
 	if _, err := os.Stat(u.Path + ".previous"); errors.Is(err, os.ErrNotExist) {
 		return os.Remove(u.mark()) // Nothing was moved yet, or the previous core is back already.
 	}
+	release, err := u.Idle(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	ctx = context.WithoutCancel(ctx)
 	if _, err := os.Stat(u.Path); err == nil && u.start(ctx) == nil {
 		return os.Remove(u.mark())
